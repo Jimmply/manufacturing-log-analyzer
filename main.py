@@ -17,8 +17,9 @@ Usage:
 """
 
 import argparse
+import json
 import sys
-import os
+from dataclasses import asdict
 from pathlib import Path
 
 # Add project root to path
@@ -34,7 +35,7 @@ from src.parser import (
     get_failure_windows,
     prepare_for_llm,
 )
-from src.analyzer import ManufacturingAnalyzer
+from src.analyzer import PROVIDERS, ManufacturingAnalyzer, evaluate_diagnoses
 from src.report import generate_report, save_report
 
 
@@ -48,11 +49,33 @@ def cmd_generate(args):
     save_logs(logs, args.output)
 
 
-def cmd_analyze(args):
-    """Run full analysis pipeline on existing logs."""
+def cmd_analyze(args) -> int:
+    """Run full analysis pipeline on existing logs. Returns a process exit code."""
     print(f"Loading logs from {args.input}...")
-    df = load_logs(args.input)
+    try:
+        df = load_logs(args.input)
+    except FileNotFoundError:
+        print(f"Error: file not found: {args.input}", file=sys.stderr)
+        return 1
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
     print(f"  → {len(df)} entries loaded")
+    if df.empty:
+        print("No usable log entries. Exiting.")
+        return 1
+
+    # Create the LLM client up front so a missing key or SDK fails fast,
+    # before any processing or partial output.
+    try:
+        analyzer = ManufacturingAnalyzer(
+            provider=args.provider,
+            api_key=args.api_key,
+            model=args.model,
+        )
+    except (ValueError, ImportError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
 
     # Traditional analysis
     print("Running feature extraction...")
@@ -64,7 +87,7 @@ def cmd_analyze(args):
     print("\nSeverity summary by machine:")
     print(severity_summary.to_string())
 
-    anomaly_count = df["is_anomaly"].sum()
+    anomaly_count = int(df["is_anomaly"].sum())
     print(f"\nSensor anomalies detected: {anomaly_count}")
 
     # Failure window detection
@@ -74,27 +97,37 @@ def cmd_analyze(args):
 
     if not windows:
         print("No failure windows detected. Exiting.")
-        return
+        return 0
 
-    # Prepare for LLM
+    # Prepare for LLM (most severe / largest windows first)
     prepared = prepare_for_llm(df, windows, max_windows=args.max_windows)
-    print(f"  → {len(prepared)} windows prepared for LLM analysis")
+    print(f"  → {len(prepared)} highest-priority windows prepared for LLM analysis")
 
     # LLM analysis
-    print(f"\nRunning LLM analysis via {args.provider} (this may take a moment)...")
-    analyzer = ManufacturingAnalyzer(
-        provider=args.provider,
-        api_key=getattr(args, "api_key", None),
-    )
+    print(f"\nRunning LLM analysis via {analyzer.provider} ({analyzer.model})...")
 
     def progress(i, total, machine_id):
         print(f"  Analyzing window {i+1}/{total} — {machine_id}...")
 
     diagnoses = analyzer.analyze_batch(prepared, progress_callback=progress)
+    failed = [d for d in diagnoses if d.failed]
+    if failed:
+        print(f"  ⚠ {len(failed)} window(s) could not be analyzed. First error:")
+        print(f"    {failed[0].root_cause}")
+    if len(failed) == len(diagnoses):
+        print("Error: every LLM call failed, so no report was written.", file=sys.stderr)
+        return 1
 
-    # Fleet summary
+    # Fleet summary + recurring patterns
     print("\nGenerating fleet summary...")
     fleet_summary = analyzer.generate_fleet_summary(diagnoses)
+    patterns = analyzer.detect_recurring_patterns(diagnoses)
+    evaluation = evaluate_diagnoses(prepared, diagnoses)
+    if evaluation["accuracy"] is not None:
+        print(
+            f"  Classification accuracy vs. ground truth: "
+            f"{evaluation['correct']}/{evaluation['scored']} ({evaluation['accuracy']:.0%})"
+        )
 
     # Generate report
     stats = {
@@ -102,16 +135,44 @@ def cmd_analyze(args):
         "Time range": f"{df['timestamp'].min()} → {df['timestamp'].max()}",
         "Machines": ", ".join(sorted(df["machine_id"].unique())),
         "Failure windows": len(windows),
+        "Windows analyzed": len(diagnoses),
         "Sensor anomalies": anomaly_count,
         "Error rate": f"{(df['severity'].isin(['ERROR', 'CRITICAL']).mean() * 100):.1f}%",
     }
 
-    report = generate_report(diagnoses, fleet_summary, stats)
+    report = generate_report(
+        diagnoses,
+        fleet_summary,
+        stats,
+        provider=analyzer.provider,
+        model=analyzer.model,
+        patterns=patterns,
+        evaluation=evaluation if evaluation["labeled"] else None,
+    )
 
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
     report_path = output_dir / "diagnostic_report.md"
     save_report(report, report_path)
+
+    # Raw results, for reproducibility and further analysis
+    json_path = output_dir / "diagnoses.json"
+    json_path.write_text(
+        json.dumps(
+            {
+                "provider": analyzer.provider,
+                "model": analyzer.model,
+                "diagnoses": [asdict(d) for d in diagnoses],
+                "fleet_summary": asdict(fleet_summary),
+                "patterns": patterns,
+                "evaluation": evaluation,
+            },
+            indent=2,
+            default=str,
+        ),
+        encoding="utf-8",
+    )
+    print(f"Raw diagnoses saved → {json_path}")
 
     # Save processed data
     csv_path = output_dir / "processed_logs.csv"
@@ -119,9 +180,10 @@ def cmd_analyze(args):
     print(f"Processed data saved → {csv_path}")
 
     print(f"\n✅ Analysis complete! Report: {report_path}")
+    return 0
 
 
-def cmd_run(args):
+def cmd_run(args) -> int:
     """Generate sample data and run full analysis."""
     data_path = Path("data/sample_logs.csv")
     logs = generate_logs(num_entries=args.num_entries, seed=args.seed)
@@ -129,7 +191,18 @@ def cmd_run(args):
 
     args.input = str(data_path)
     args.output = args.output or "reports"
-    cmd_analyze(args)
+    return cmd_analyze(args)
+
+
+def _add_llm_args(sub):
+    sub.add_argument(
+        "-p", "--provider", type=str, default="gemini",
+        choices=PROVIDERS,
+        help="LLM provider (default: gemini, which has a free tier)",
+    )
+    sub.add_argument("-m", "--model", type=str, default=None,
+                     help="Model name override (default: a sensible model per provider)")
+    sub.add_argument("--api-key", type=str, default=None, help="API key (or set the env var)")
 
 
 def main():
@@ -151,12 +224,7 @@ def main():
     ana_parser.add_argument("-i", "--input", type=str, required=True)
     ana_parser.add_argument("-o", "--output", type=str, default="reports")
     ana_parser.add_argument("--max-windows", type=int, default=10)
-    ana_parser.add_argument(
-        "-p", "--provider", type=str, default="gemini",
-        choices=["gemini", "groq", "ollama", "anthropic", "openai"],
-        help="LLM provider (default: gemini — free)",
-    )
-    ana_parser.add_argument("--api-key", type=str, default=None, help="API key (or set env var)")
+    _add_llm_args(ana_parser)
 
     # Run (generate + analyze)
     run_parser = subparsers.add_parser("run", help="Generate + analyze in one step")
@@ -164,24 +232,20 @@ def main():
     run_parser.add_argument("-o", "--output", type=str, default="reports")
     run_parser.add_argument("--max-windows", type=int, default=5)
     run_parser.add_argument("--seed", type=int, default=42)
-    run_parser.add_argument(
-        "-p", "--provider", type=str, default="gemini",
-        choices=["gemini", "groq", "ollama", "anthropic", "openai"],
-        help="LLM provider (default: gemini — free)",
-    )
-    run_parser.add_argument("--api-key", type=str, default=None, help="API key (or set env var)")
+    _add_llm_args(run_parser)
 
     args = parser.parse_args()
 
     if args.command == "generate":
         cmd_generate(args)
-    elif args.command == "analyze":
-        cmd_analyze(args)
-    elif args.command == "run":
-        cmd_run(args)
-    else:
-        parser.print_help()
+        return 0
+    if args.command == "analyze":
+        return cmd_analyze(args)
+    if args.command == "run":
+        return cmd_run(args)
+    parser.print_help()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

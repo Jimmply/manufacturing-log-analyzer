@@ -14,25 +14,26 @@ Built with real-world manufacturing domain knowledge from analyzing 0.5–1 TB p
 
 1. **Generates realistic synthetic manufacturing logs** — sensor telemetry, error codes, operator notes with correlated failure patterns (thermal runaway, beam misalignment, gas system failures, etc.)
 2. **Classical analysis pipeline** — rolling statistics, Z-score anomaly detection, failure window clustering, feature extraction
-3. **LLM-powered diagnosis** — sends structured failure windows to Claude (Anthropic API) for root cause classification, severity assessment, and maintenance recommendations
-4. **Fleet-level reporting** — aggregates findings across machines, identifies cross-machine patterns, prioritizes maintenance actions
-5. **Interactive dashboard** — Streamlit UI for exploring sensor trends, failure windows, and LLM analysis results
+3. **LLM-powered diagnosis** — sends the highest-priority failure windows (most severe, most events) to the LLM of your choice for root cause classification, severity assessment, and maintenance recommendations
+4. **Fleet-level reporting** — aggregates findings across machines, flags repeat offenders and the dominant failure mode, prioritizes maintenance actions
+5. **Accuracy scoring** — when logs carry a `failure_category` label (the synthetic data does), the LLM's classifications are scored against it, so you can compare providers and models with a number instead of a hunch
+6. **Interactive dashboard** — Streamlit UI for exploring sensor trends, failure windows, and LLM analysis results
 
 ## Results at a Glance
 
-Example run on a 2,000-row synthetic fleet log (`seed=42`, 5 machines over 90 days):
+Example run on a 2,000-row synthetic fleet log (`seed=42`, 5 machines over about 3 weeks):
 
 | Metric | Value |
 |---|---|
 | Logs ingested | **2,000** rows across 5 machines (LC-01…03, WD-01…02) |
 | Severity breakdown | INFO 45% · WARNING 26% · ERROR 21% · **CRITICAL 7%** |
 | Failure categories modeled | **6** — Thermal, Optical, Pneumatic, Mechanical, Material, Electrical |
-| Named failure scenarios | **6** — thermal_runaway, beam_misalignment, gas_system_failure, mechanical_wear, material_defect, electrical_fault |
-| Point-anomaly flags (Z‑score ≥ 3σ) | 7 (0.4% rate) |
-| **Failure windows surfaced to LLM** | **355** — clustered by machine + time proximity, each a structured 10-field record |
-| LLM providers supported | 4 — Claude · Gemini (free) · OpenAI/Groq · Ollama (local) |
+| Sensor anomaly flags (Z-score > 2.5 vs. prior 24h baseline) | **402** — 81% land on ERROR/CRITICAL rows, catching 57% of them |
+| Failure windows found | **355** — clustered by machine + time proximity (59 with 3+ events) |
+| Windows sent to the LLM | Top N by severity and size (`--max-windows`, default 10) |
+| LLM providers supported | 5 — Gemini (free tier) · Groq (free tier) · Ollama (local) · Anthropic · OpenAI |
 
-The failure-window count is the one that matters — each window is an LLM input, and the fleet-report step aggregates classifications across all 355 to produce a prioritized maintenance list.
+Each failure window is one LLM call, so the analyzer ranks them and spends the budget on CRITICAL, multi-event incidents first. The fleet-report step then aggregates those diagnoses into a prioritized maintenance list.
 
 ## Architecture
 
@@ -41,7 +42,7 @@ Raw Logs → Parser (Pandas) → Feature Engineering → Anomaly Detection
                                                         ↓
                                               Failure Window Detection
                                                         ↓
-                                              LLM Analysis (Claude API)
+                                     LLM Analysis (Gemini / Groq / Ollama / Claude / GPT)
                                                         ↓
                                         Diagnostic Report + Dashboard
 ```
@@ -78,7 +79,12 @@ pip install openai
 # Install Ollama: https://ollama.com
 ollama pull llama3.1:8b
 ollama serve  # keep running in another terminal
+# Ollama on another host? export OLLAMA_BASE_URL=http://host:11434/v1
 ```
+
+**Paid options:** set `ANTHROPIC_API_KEY` (Claude) or `OPENAI_API_KEY`, then pass `-p anthropic` or `-p openai`.
+
+Default models: Gemini `gemini-3.8-flash`, Groq `llama-3.3-70b-versatile`, Ollama `llama3.1:8b`, Anthropic `claude-sonnet-5-5`, OpenAI `gpt-4o-mini`. Use `--model` (CLI) or the Model field (dashboard) to pick another one.
 
 ### 3. Run
 
@@ -97,7 +103,12 @@ python main.py run -n 2000 --max-windows 5 -p ollama
 **CLI — analyze existing logs:**
 ```bash
 python main.py analyze --input your_logs.csv --output reports/ -p gemini
+
+# Different model:
+python main.py analyze -i your_logs.csv -p groq --model llama-3.1-8b-instant
 ```
+
+Each analysis writes three files to the output folder: `diagnostic_report.md` (the report), `diagnoses.json` (raw LLM results, patterns and accuracy) and `processed_logs.csv` (logs with features and anomaly flags).
 
 **Web dashboard:**
 ```bash
@@ -114,7 +125,7 @@ streamlit run app.py
 
 ## Input Format
 
-The analyzer expects CSV files with these columns:
+The analyzer expects CSV files with these columns. `error_code` and `operator_notes` are optional (blank if missing). Missing required columns produce a clear error instead of a crash.
 
 | Column | Type | Description |
 |--------|------|-------------|
@@ -129,16 +140,19 @@ The analyzer expects CSV files with these columns:
 | `feed_rate_mm_min` | float | Cutting feed rate in mm/min |
 | `coolant_flow_lpm` | float | Coolant flow rate in liters/min |
 | `operator_notes` | string | Free-text operator observations |
+| `failure_category` | string | *Optional* ground-truth label (e.g. `THERMAL`), used only to score the LLM |
 
 ## How the LLM Analysis Works
 
 The system doesn't just throw raw logs at an LLM. Instead, it follows a structured pipeline:
 
-1. **Traditional parsing** extracts time features, computes rolling statistics, and flags statistical anomalies using Z-scores
-2. **Failure window detection** clusters ERROR/CRITICAL events on the same machine within a configurable time gap
-3. **Context preparation** structures each failure window with sensor data, error codes, and operator notes into a formatted prompt
-4. **LLM classification** asks Claude to identify root causes, classify failure modes (THERMAL, OPTICAL, PNEUMATIC, MECHANICAL, MATERIAL, ELECTRICAL), assess severity, and recommend specific maintenance actions
-5. **Fleet aggregation** sends all individual diagnoses back to Claude for cross-machine pattern detection and maintenance prioritization
+1. **Traditional parsing** validates the CSV, extracts time features, and computes a per-machine rolling baseline (previous 24h) for every sensor. The baseline excludes the reading being tested, so a spike can't hide inside its own average.
+2. **Anomaly detection** flags readings more than 2.5 standard deviations from that baseline
+3. **Failure window detection** clusters ERROR/CRITICAL events on the same machine within a configurable time gap
+4. **Prioritization** ranks windows (CRITICAL first, then most events, then longest) so a limited LLM budget goes to the incidents that matter
+5. **Context preparation** structures each window with sensor data, the sensors flagged as anomalous, error codes, and operator notes. Ground-truth labels are never sent to the model.
+6. **LLM classification** asks the model to identify root causes, classify failure modes (THERMAL, OPTICAL, PNEUMATIC, MECHANICAL, MATERIAL, ELECTRICAL), assess severity, and recommend specific maintenance actions. JSON mode is requested where the provider supports it, responses are validated, and rate limits or transient errors are retried with backoff. A window that still fails is reported as failed instead of stopping the run.
+7. **Fleet aggregation** sends the successful diagnoses back to the LLM for cross-machine pattern detection and maintenance prioritization, and scores the classifications against ground truth when labels exist
 
 This hybrid approach means the LLM focuses on what it does best — interpreting unstructured operator notes and reasoning about complex multi-signal failure patterns — while the classical pipeline handles what it does best — statistical computation and anomaly detection.
 
@@ -163,6 +177,8 @@ Each scenario includes correlated sensor signatures and realistic operator notes
 pytest tests/ -v
 ```
 
+The tests use fake LLM backends, so they need no API keys or provider SDKs (just pandas, numpy and pytest).
+
 ## Tech Stack
 
 - **Python** — Pandas, NumPy for data processing
@@ -182,16 +198,15 @@ manufacturing-log-analyzer/
 │   ├── __init__.py
 │   ├── generator.py     # Synthetic log generation
 │   ├── parser.py        # Data parsing + feature engineering
-│   ├── analyzer.py      # LLM-powered analysis (Claude API)
+│   ├── analyzer.py      # LLM providers, analysis, evaluation
 │   └── report.py        # Markdown report generation
 ├── tests/
-│   └── test_parser.py   # Unit tests
+│   ├── test_parser.py           # Parsing, anomalies, prioritization
+│   ├── test_analyzer.py         # LLM layer with fake backends
+│   └── test_report_and_cli.py   # Report + end-to-end CLI run
 └── data/                # Generated data (gitignored)
 ```
 
 ## License
 
 MIT
-=======
-# manufacturing-log-analyzer
->>>>>>> 26062762b4f66d21a73f42aa6f712300aefb32ce
