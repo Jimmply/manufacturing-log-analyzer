@@ -135,3 +135,94 @@ class TestEdgeCases:
         df["timestamp"] = pd.to_datetime(df["timestamp"])
         windows = get_failure_windows(df)
         assert windows == []
+
+
+class TestNormalization:
+    def test_missing_required_columns(self):
+        import io
+        with pytest.raises(ValueError, match="laser_power_w"):
+            load_logs(io.StringIO("timestamp,machine_id,severity\n2025-01-01,LC-01,INFO\n"))
+
+    def test_optional_text_columns_filled(self, tmp_path):
+        logs = generate_logs(num_entries=20, seed=3)
+        df = pd.DataFrame(logs).drop(columns=["failure_category", "operator_notes"])
+        path = tmp_path / "minimal.csv"
+        df.to_csv(path, index=False)
+        loaded = load_logs(path)
+        assert (loaded["failure_category"] == "").all()
+        assert loaded["error_code"].isna().sum() == 0
+        assert loaded["operator_notes"].isna().sum() == 0
+
+    def test_bad_rows_handled(self):
+        import io
+        csv = (
+            "timestamp,machine_id,severity,laser_power_w,temperature_c,gas_pressure_psi,"
+            "beam_alignment_mm,feed_rate_mm_min,coolant_flow_lpm\n"
+            "not-a-date,LC-01,INFO,1,1,1,1,1,1\n"
+            "2025-01-01 01:00,LC-01, error ,abc,1,1,1,1,1\n"
+        )
+        df = load_logs(io.StringIO(csv))
+        assert len(df) == 1
+        assert df.loc[0, "severity"] == "ERROR"
+        assert pd.isna(df.loc[0, "laser_power_w"])
+
+
+class TestAnomalyDetection:
+    def _steady(self, n=40, spike_at=None):
+        rows = []
+        base = pd.Timestamp("2025-01-01")
+        for i in range(n):
+            temp = 25.0 + (i % 3) * 0.5
+            if i == spike_at:
+                temp = 80.0
+            rows.append({
+                "timestamp": base + pd.Timedelta(minutes=30 * i), "machine_id": "LC-01",
+                "severity": "INFO", "laser_power_w": 2000.0, "temperature_c": temp,
+                "gas_pressure_psi": 150.0, "beam_alignment_mm": 0.02,
+                "feed_rate_mm_min": 2000.0, "coolant_flow_lpm": 10.0,
+            })
+        return pd.DataFrame(rows)
+
+    def test_single_spike_is_flagged(self):
+        # Regression: when a reading was part of its own baseline, a lone
+        # spike among a handful of readings could never exceed z = 2.5.
+        df = flag_anomalies(compute_sensor_stats(self._steady(spike_at=30)))
+        assert bool(df.loc[30, "temperature_c_anomaly"])
+        assert df["temperature_c_anomaly"].sum() == 1
+
+    def test_needs_history_before_flagging(self):
+        df = flag_anomalies(compute_sensor_stats(self._steady(spike_at=2)))
+        assert not df["is_anomaly"].any()
+
+    def test_preserves_row_order(self, df):
+        result = compute_sensor_stats(df)
+        assert list(result["timestamp"]) == list(df["timestamp"])
+
+    def test_anomalies_concentrate_on_failures(self, df):
+        result = flag_anomalies(compute_sensor_stats(df))
+        flagged = result[result["is_anomaly"]]
+        assert len(flagged) > 0
+        assert flagged["severity"].isin(["ERROR", "CRITICAL"]).mean() > 0.6
+
+
+class TestPrioritization:
+    def test_prepare_for_llm_puts_worst_windows_first(self, df):
+        df = flag_anomalies(compute_sensor_stats(df))
+        windows = get_failure_windows(df)
+        prepared = prepare_for_llm(df, windows, max_windows=5)
+        severities = [p["max_severity"] for p in prepared]
+        assert severities == sorted(severities, key=lambda s: s != "CRITICAL")
+        counts = [p["event_count"] for p in prepared if p["max_severity"] == prepared[0]["max_severity"]]
+        assert counts == sorted(counts, reverse=True)
+
+    def test_prepare_for_llm_chronological_option(self, df):
+        windows = get_failure_windows(df)
+        prepared = prepare_for_llm(df, windows, max_windows=5, prioritize=False)
+        assert [p["start"] for p in prepared] == [str(w["start"]) for w in windows[:5]]
+
+    def test_prepared_entries_are_json_safe(self, df):
+        import json
+        df = flag_anomalies(compute_sensor_stats(df))
+        prepared = prepare_for_llm(df, get_failure_windows(df), max_windows=10)
+        text = json.dumps(prepared, allow_nan=False)
+        assert "anomalous_sensors" in text
