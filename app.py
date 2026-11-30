@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from src.generator import generate_logs, save_logs
 from src.parser import (
+    SENSOR_COLS,
     load_logs,
     add_time_features,
     compute_sensor_stats,
@@ -28,8 +29,24 @@ from src.parser import (
     get_failure_windows,
     prepare_for_llm,
 )
-from src.analyzer import ManufacturingAnalyzer
+from src.analyzer import (
+    DEFAULT_MODELS,
+    ENV_KEYS,
+    FREE_KEY_URLS,
+    ManufacturingAnalyzer,
+    evaluate_diagnoses,
+)
 from src.report import generate_report
+
+ROLLING_WINDOW_HOURS = 24
+
+
+@st.cache_data(show_spinner="Processing logs...")
+def process_logs(raw: pd.DataFrame) -> pd.DataFrame:
+    """Feature extraction + anomaly flags (cached so reruns stay fast)."""
+    df = add_time_features(raw)
+    df = compute_sensor_stats(df, window_hours=ROLLING_WINDOW_HOURS)
+    return flag_anomalies(df)
 
 
 # ---------------------------------------------------------------------------
@@ -75,9 +92,11 @@ if data_source == "Generate synthetic data":
 else:
     uploaded = st.sidebar.file_uploader("Upload manufacturing logs (CSV)", type=["csv"])
     if uploaded:
-        df = pd.read_csv(uploaded, parse_dates=["timestamp"])
-        df.sort_values("timestamp", inplace=True)
-        df.reset_index(drop=True, inplace=True)
+        try:
+            df = load_logs(uploaded)
+        except Exception as e:
+            st.error(f"Couldn't read that CSV: {e}")
+            st.stop()
 
 # Load existing data if available
 if df is None and Path("data/sample_logs.csv").exists():
@@ -88,14 +107,17 @@ if df is None:
     st.info("👈 Generate or upload data to get started.")
     st.stop()
 
+if df.empty:
+    st.warning("The log file has no usable rows.")
+    st.stop()
+
 
 # ---------------------------------------------------------------------------
 # Process data
 # ---------------------------------------------------------------------------
 
-df = add_time_features(df)
-df = compute_sensor_stats(df)
-df = flag_anomalies(df)
+df = process_logs(df)
+windows = get_failure_windows(df)
 
 # ---------------------------------------------------------------------------
 # Overview tab
@@ -153,7 +175,7 @@ with tab_overview:
     st.plotly_chart(fig_machine, use_container_width=True)
 
     st.subheader("Failure Categories")
-    cat_counts = df[df["failure_category"] != ""]["failure_category"].value_counts()
+    cat_counts = df.loc[df["failure_category"] != "", "failure_category"].value_counts()
     if not cat_counts.empty:
         fig_cat = px.pie(
             values=cat_counts.values,
@@ -173,14 +195,7 @@ with tab_overview:
 with tab_sensors:
     st.header("Sensor Trends")
 
-    sensor_cols = [
-        "laser_power_w",
-        "temperature_c",
-        "gas_pressure_psi",
-        "beam_alignment_mm",
-        "feed_rate_mm_min",
-        "coolant_flow_lpm",
-    ]
+    sensor_cols = SENSOR_COLS
 
     selected_machine = st.selectbox(
         "Select machine", sorted(df["machine_id"].unique())
@@ -200,7 +215,9 @@ with tab_sensors:
                 size=4,
                 color=[
                     "#F44336" if a else "#2196F3"
-                    for a in machine_df.get(f"{selected_sensor}_anomaly", [False] * len(machine_df))
+                    for a in machine_df.get(
+                        f"{selected_sensor}_anomaly", pd.Series(False, index=machine_df.index)
+                    )
                 ],
             ),
             line=dict(color="#2196F3", width=1),
@@ -214,7 +231,7 @@ with tab_sensors:
                 x=machine_df["timestamp"],
                 y=machine_df[rolling_col],
                 mode="lines",
-                name="Rolling Mean (4h)",
+                name=f"Baseline ({ROLLING_WINDOW_HOURS}h rolling mean)",
                 line=dict(color="#FF9800", width=2, dash="dash"),
             )
         )
@@ -245,8 +262,6 @@ with tab_sensors:
 
 with tab_failures:
     st.header("Failure Windows")
-
-    windows = get_failure_windows(df)
 
     if not windows:
         st.success("No failure windows detected in this dataset.")
@@ -281,8 +296,9 @@ with tab_failures:
 with tab_llm:
     st.header("🤖 LLM-Powered Failure Analysis")
     st.write(
-        "Uses Claude (Anthropic) to analyze failure windows, classify root causes, "
-        "and generate actionable maintenance recommendations."
+        "Sends the highest-priority failure windows (most severe, most events first) "
+        "to the LLM you choose to classify root causes and generate actionable "
+        "maintenance recommendations."
     )
 
     api_key = ""
@@ -297,12 +313,10 @@ with tab_llm:
         st.info("Make sure Ollama is running locally (`ollama serve`) with a model pulled (`ollama pull llama3.1:8b`).")
         api_key = "ollama"
     else:
-        env_keys = {"gemini": "GEMINI_API_KEY", "groq": "GROQ_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
-        free_urls = {"gemini": "https://aistudio.google.com/apikey", "groq": "https://console.groq.com/keys"}
-        env_key = env_keys.get(provider_key, "")
+        env_key = ENV_KEYS.get(provider_key) or ""
         help_text = f"Set {env_key} env var to avoid re-entering."
-        if provider_key in free_urls:
-            help_text += f" Get a free key: {free_urls[provider_key]}"
+        if provider_key in FREE_KEY_URLS:
+            help_text += f" Get a free key: {FREE_KEY_URLS[provider_key]}"
         api_key = st.text_input(
             f"{provider_key.title()} API Key",
             type="password",
@@ -310,46 +324,63 @@ with tab_llm:
             help=help_text,
         )
 
-    windows = get_failure_windows(df)
+    model = st.text_input(
+        "Model",
+        value=DEFAULT_MODELS[provider_key],
+        help="Override if your account uses a different model name.",
+    ).strip() or None
+
     if not windows:
         st.success("No failure windows to analyze.")
         st.stop()
 
     prepared = prepare_for_llm(df, windows, max_windows=20)
 
-    max_windows = st.slider(
-        "Number of failure windows to analyze",
-        1,
-        min(len(prepared), 20),
-        min(5, len(prepared)),
-    )
+    if len(prepared) > 1:
+        max_windows = st.slider(
+            "Number of failure windows to analyze",
+            1,
+            len(prepared),
+            min(5, len(prepared)),
+        )
+    else:
+        max_windows = 1
+        st.caption("1 failure window to analyze.")
 
     if st.button("Run LLM Analysis", type="primary", disabled=not api_key):
         try:
-            analyzer = ManufacturingAnalyzer(provider=provider_key, api_key=api_key)
+            analyzer = ManufacturingAnalyzer(provider=provider_key, api_key=api_key, model=model)
+        except (ValueError, ImportError) as e:
+            st.error(str(e))
+            st.stop()
 
-            progress_bar = st.progress(0, text="Initializing...")
-            diagnoses = []
+        to_analyze = prepared[:max_windows]
+        progress_bar = st.progress(0.0, text="Initializing...")
 
-            for i, window in enumerate(prepared[:max_windows]):
-                progress_bar.progress(
-                    (i + 1) / (max_windows + 1),
-                    text=f"Analyzing {window['machine_id']} ({i+1}/{max_windows})...",
-                )
-                result = analyzer.analyze_window(window)
-                diagnoses.append(result)
+        def progress(i, total, machine_id):
+            progress_bar.progress(
+                i / (total + 1), text=f"Analyzing {machine_id} ({i + 1}/{total})..."
+            )
 
-            progress_bar.progress(1.0, text="Generating fleet summary...")
-            fleet_summary = analyzer.generate_fleet_summary(diagnoses)
+        diagnoses = analyzer.analyze_batch(to_analyze, progress_callback=progress)
 
-            st.session_state["diagnoses"] = diagnoses
-            st.session_state["fleet_summary"] = fleet_summary
+        progress_bar.progress(max_windows / (max_windows + 1), text="Generating fleet summary...")
+        fleet_summary = analyzer.generate_fleet_summary(diagnoses)
+        progress_bar.empty()
 
-            progress_bar.empty()
+        st.session_state["diagnoses"] = diagnoses
+        st.session_state["fleet_summary"] = fleet_summary
+        st.session_state["patterns"] = analyzer.detect_recurring_patterns(diagnoses)
+        st.session_state["evaluation"] = evaluate_diagnoses(to_analyze, diagnoses)
+        st.session_state["engine"] = (analyzer.provider, analyzer.model)
+
+        failed = [d for d in diagnoses if d.failed]
+        if len(failed) == len(diagnoses):
+            st.error(f"Every window failed to analyze. First error: {failed[0].root_cause}")
+        elif failed:
+            st.warning(f"✅ Done, but {len(failed)} of {len(diagnoses)} windows failed to analyze.")
+        else:
             st.success("✅ Analysis complete!")
-
-        except Exception as e:
-            st.error(f"Analysis failed: {e}")
 
     # Display results
     if "fleet_summary" in st.session_state:
@@ -375,13 +406,21 @@ with tab_llm:
             for alert in summary.trend_alerts:
                 st.warning(f"⚠️ {alert}")
 
+    evaluation = st.session_state.get("evaluation")
+    if evaluation and evaluation.get("accuracy") is not None:
+        st.metric(
+            "Classification accuracy vs. ground truth",
+            f"{evaluation['accuracy']:.0%}",
+            help=f"{evaluation['correct']} of {evaluation['scored']} labeled windows "
+                 "classified into the right failure category.",
+        )
+
     if "diagnoses" in st.session_state:
         st.subheader("Detailed Diagnoses")
         for d in st.session_state["diagnoses"]:
-            with st.expander(
-                f"{'🔴' if d.severity_assessment == 'CRITICAL' else '🟠'} "
-                f"{d.machine_id} — {d.failure_mode} ({d.confidence:.0%} confidence)"
-            ):
+            icon = "⚪" if d.failed else ("🔴" if d.severity_assessment == "CRITICAL" else "🟠")
+            label = "analysis failed" if d.failed else f"{d.failure_mode} ({d.confidence:.0%} confidence)"
+            with st.expander(f"{icon} {d.machine_id} — {label}"):
                 st.write(f"**Root Cause:** {d.root_cause}")
                 st.write(f"**Time:** {d.start} → {d.end}")
 
@@ -409,10 +448,16 @@ with tab_llm:
             "Machines": ", ".join(sorted(df["machine_id"].unique())),
             "Failure windows analyzed": len(st.session_state["diagnoses"]),
         }
+        provider_used, model_used = st.session_state.get("engine", (None, None))
+        evaluation = st.session_state.get("evaluation") or {}
         report_md = generate_report(
             st.session_state["diagnoses"],
             st.session_state.get("fleet_summary"),
             stats,
+            provider=provider_used,
+            model=model_used,
+            patterns=st.session_state.get("patterns"),
+            evaluation=evaluation if evaluation.get("labeled") else None,
         )
         st.download_button(
             "📥 Download Full Report (Markdown)",
