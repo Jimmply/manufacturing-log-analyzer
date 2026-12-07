@@ -84,6 +84,8 @@ def test_cli_analyze_end_to_end(tmp_path, monkeypatch):
     data = json.loads((out / "diagnoses.json").read_text())
     assert len(data["diagnoses"]) == 4
     assert data["evaluation"]["scored"] == 4
+    assert data["evaluation"]["baseline"]["scored"] == 4
+    assert "random forest" in report
     assert (out / "processed_logs.csv").exists()
 
 

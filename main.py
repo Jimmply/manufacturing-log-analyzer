@@ -14,6 +14,9 @@ Usage:
 
     # Generate data + analyze in one step
     python main.py run --num-entries 2000 --max-windows 5
+
+    # Classical ML baseline (no API key needed)
+    python main.py baseline --input data/sample_logs.csv
 """
 
 import argparse
@@ -34,9 +37,11 @@ from src.parser import (
     get_severity_summary,
     get_failure_windows,
     prepare_for_llm,
+    rank_failure_windows,
 )
 from src.analyzer import PROVIDERS, ManufacturingAnalyzer, evaluate_diagnoses
 from src.report import generate_report, save_report
+from src import baseline as ml_baseline
 
 
 def cmd_generate(args):
@@ -45,6 +50,7 @@ def cmd_generate(args):
         num_entries=args.num_entries,
         start_date=args.start_date,
         seed=args.seed,
+        signal_strength=args.signal,
     )
     save_logs(logs, args.output)
 
@@ -128,6 +134,21 @@ def cmd_analyze(args) -> int:
             f"  Classification accuracy vs. ground truth: "
             f"{evaluation['correct']}/{evaluation['scored']} ({evaluation['accuracy']:.0%})"
         )
+        # Same windows, classical model trained on all the other windows
+        ranked = rank_failure_windows(windows)
+        try:
+            comparison = ml_baseline.compare_with_llm(
+                ranked[: len(prepared)], ranked[len(prepared):], diagnoses
+            )
+        except ImportError:
+            comparison = None
+            print("  (ML baseline skipped: pip install scikit-learn to compare)")
+        if comparison:
+            evaluation["baseline"] = comparison
+            print(
+                f"  ML baseline on the same windows: "
+                f"{comparison['correct']}/{comparison['scored']} ({comparison['accuracy']:.0%})"
+            )
 
     # Generate report
     stats = {
@@ -183,10 +204,61 @@ def cmd_analyze(args) -> int:
     return 0
 
 
+def cmd_baseline(args) -> int:
+    """Train and test the classical ML baseline. Needs no LLM or API key."""
+    try:
+        df = load_logs(args.input)
+    except FileNotFoundError:
+        print(f"Error: file not found: {args.input}", file=sys.stderr)
+        return 1
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+    df = flag_anomalies(compute_sensor_stats(df))
+    windows = get_failure_windows(df)
+    try:
+        result = ml_baseline.evaluate_baseline(
+            windows,
+            test_fraction=args.test_fraction,
+            use_error_codes=args.with_codes,
+        )
+    except ImportError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+    features = "sensors + error codes" if args.with_codes else "sensors only"
+    print(f"ML baseline: random forest, {features}")
+    print(
+        f"  Train on the first {result['train_windows']} windows, "
+        f"test on the last {result['test_windows']} (chronological split)"
+    )
+    print(
+        f"  Accuracy: {result['correct']}/{result['scored']} ({result['accuracy']:.0%}), "
+        f"majority-class guess ({result['majority_class']}): {result['majority_accuracy']:.0%}"
+    )
+    print("  Recall by category:")
+    for cat, recall in result["per_class_recall"].items():
+        print(f"    {cat:<11} {recall:.0%}")
+    print("  Top features:")
+    for name, imp in result["top_features"]:
+        print(f"    {name:<26} {imp:.3f}")
+
+    if args.output:
+        out = Path(args.output)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(result, indent=2), encoding="utf-8")
+        print(f"Results saved → {out}")
+    return 0
+
+
 def cmd_run(args) -> int:
     """Generate sample data and run full analysis."""
     data_path = Path("data/sample_logs.csv")
-    logs = generate_logs(num_entries=args.num_entries, seed=args.seed)
+    logs = generate_logs(num_entries=args.num_entries, seed=args.seed, signal_strength=args.signal)
     save_logs(logs, data_path)
 
     args.input = str(data_path)
@@ -218,6 +290,8 @@ def main():
     gen_parser.add_argument("-o", "--output", type=str, default="data/sample_logs.csv")
     gen_parser.add_argument("--start-date", type=str, default="2025-01-01")
     gen_parser.add_argument("--seed", type=int, default=42)
+    gen_parser.add_argument("--signal", type=float, default=1.0,
+                            help="Fault signal strength in the sensors, 0 to 1 (lower is harder)")
 
     # Analyze
     ana_parser = subparsers.add_parser("analyze", help="Analyze existing logs")
@@ -232,7 +306,21 @@ def main():
     run_parser.add_argument("-o", "--output", type=str, default="reports")
     run_parser.add_argument("--max-windows", type=int, default=5)
     run_parser.add_argument("--seed", type=int, default=42)
+    run_parser.add_argument("--signal", type=float, default=1.0,
+                            help="Fault signal strength in the sensors, 0 to 1 (lower is harder)")
     _add_llm_args(run_parser)
+
+    # Classical ML baseline
+    base_parser = subparsers.add_parser(
+        "baseline", help="Train and test a classical ML classifier (no API key needed)"
+    )
+    base_parser.add_argument("-i", "--input", type=str, required=True)
+    base_parser.add_argument("--test-fraction", type=float, default=0.3,
+                             help="Share of the latest windows held out for testing (default 0.3)")
+    base_parser.add_argument("--with-codes", action="store_true",
+                             help="Also use error code families as features")
+    base_parser.add_argument("-o", "--output", type=str, default=None,
+                             help="Optional path for a JSON file with the results")
 
     args = parser.parse_args()
 
@@ -243,6 +331,8 @@ def main():
         return cmd_analyze(args)
     if args.command == "run":
         return cmd_run(args)
+    if args.command == "baseline":
+        return cmd_baseline(args)
     parser.print_help()
     return 0
 
