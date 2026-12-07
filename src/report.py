@@ -168,6 +168,15 @@ def generate_evaluation_section(evaluation: dict) -> str:
         )
     if evaluation.get("failed"):
         lines.append(f"\n{evaluation['failed']} labeled window(s) failed to analyze and were excluded.")
+    baseline = evaluation.get("baseline")
+    if baseline and baseline.get("accuracy") is not None:
+        features = "sensor and error code" if baseline.get("use_error_codes") else "sensor"
+        lines.append(
+            f"\nFor reference, a random forest on {features} features, trained on the "
+            f"{baseline.get('train_windows', 0)} other labeled windows, got "
+            f"**{baseline['correct']} / {baseline['scored']} ({baseline['accuracy']:.0%})** "
+            f"on the same windows."
+        )
     confusion = evaluation.get("confusion") or {}
     if confusion:
         lines += ["", "| Actual → Predicted | Count |", "|---|---|"]

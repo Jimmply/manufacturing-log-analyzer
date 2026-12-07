@@ -185,19 +185,34 @@ def _pick_severity() -> str:
     )[0]
 
 
-def _sensor_reading(name: str, overrides: dict | None = None) -> float:
-    """Generate a sensor value, optionally from an override range."""
+def _sensor_reading(
+    name: str,
+    overrides: dict | None = None,
+    signal_strength: float = 1.0,
+) -> float:
+    """
+    Generate a sensor value, optionally from an override (fault) range.
+
+    `signal_strength` scales how far a fault reading moves from normal:
+    1.0 draws straight from the fault range, 0.0 gives a normal reading,
+    and values in between blend the two, so fault signatures overlap with
+    normal operation and with each other.
+    """
     if overrides and name in overrides:
         lo, hi = overrides[name]
+        val = random.uniform(lo, hi)
+        if signal_strength < 1.0:
+            normal = random.uniform(*SENSOR_RANGES[name])
+            val = normal + signal_strength * (val - normal)
     else:
-        lo, hi = SENSOR_RANGES[name]
-    val = random.uniform(lo, hi)
+        val = random.uniform(*SENSOR_RANGES[name])
     return round(val, 2) if "alignment" in name or "coolant" in name else round(val, 1)
 
 
 def _generate_entry(
     timestamp: datetime,
     force_scenario: dict | None = None,
+    signal_strength: float = 1.0,
 ) -> dict:
     """Generate a single log entry."""
     severity = _pick_severity()
@@ -236,18 +251,19 @@ def _generate_entry(
         "severity": severity,
         "error_code": error_code,
         "failure_category": scenario["category"] if scenario else "",
-        "laser_power_w": _sensor_reading("laser_power_w", overrides),
-        "temperature_c": _sensor_reading("temperature_c", overrides),
-        "gas_pressure_psi": _sensor_reading("gas_pressure_psi", overrides),
-        "beam_alignment_mm": _sensor_reading("beam_alignment_mm", overrides),
-        "feed_rate_mm_min": _sensor_reading("feed_rate_mm_min", overrides),
-        "coolant_flow_lpm": _sensor_reading("coolant_flow_lpm", overrides),
+        "laser_power_w": _sensor_reading("laser_power_w", overrides, signal_strength),
+        "temperature_c": _sensor_reading("temperature_c", overrides, signal_strength),
+        "gas_pressure_psi": _sensor_reading("gas_pressure_psi", overrides, signal_strength),
+        "beam_alignment_mm": _sensor_reading("beam_alignment_mm", overrides, signal_strength),
+        "feed_rate_mm_min": _sensor_reading("feed_rate_mm_min", overrides, signal_strength),
+        "coolant_flow_lpm": _sensor_reading("coolant_flow_lpm", overrides, signal_strength),
         "operator_notes": note,
     }
 
 
 def _generate_correlated_burst(
     start: datetime,
+    signal_strength: float = 1.0,
 ) -> list[dict]:
     """
     Generate a correlated failure burst: 3-6 entries from the same scenario
@@ -259,7 +275,7 @@ def _generate_correlated_burst(
     ts = start
     severities = ["WARNING"] + ["ERROR"] * (count - 2) + ["CRITICAL"]
     for i in range(count):
-        entry = _generate_entry(ts, force_scenario=scenario)
+        entry = _generate_entry(ts, force_scenario=scenario, signal_strength=signal_strength)
         entry["severity"] = severities[min(i, len(severities) - 1)]
         entry["machine_id"] = entries[0]["machine_id"] if entries else entry["machine_id"]
         entries.append(entry)
@@ -272,6 +288,7 @@ def generate_logs(
     start_date: str = "2025-01-01",
     burst_probability: float = 0.03,
     seed: int = 42,
+    signal_strength: float = 1.0,
 ) -> list[dict]:
     """
     Generate a full dataset of synthetic manufacturing logs.
@@ -281,21 +298,27 @@ def generate_logs(
         start_date: Start date for the log timeline.
         burst_probability: Probability of a correlated failure burst at each step.
         seed: Random seed for reproducibility.
+        signal_strength: How strongly faults show in the sensors, 0 to 1.
+            1.0 (default) keeps each fault's sensor signature fully distinct;
+            lower values blend fault readings toward normal for a harder
+            benchmark. 1.0 reproduces earlier datasets exactly for a given seed.
 
     Returns:
         List of log entry dictionaries, sorted by timestamp.
     """
+    if not 0.0 <= signal_strength <= 1.0:
+        raise ValueError(f"signal_strength must be between 0 and 1, got {signal_strength}")
     random.seed(seed)
     entries = []
     ts = datetime.strptime(start_date, "%Y-%m-%d")
 
     while len(entries) < num_entries:
         if random.random() < burst_probability:
-            burst = _generate_correlated_burst(ts)
+            burst = _generate_correlated_burst(ts, signal_strength)
             entries.extend(burst)
             ts = datetime.strptime(burst[-1]["timestamp"], "%Y-%m-%d %H:%M:%S")
         else:
-            entries.append(_generate_entry(ts))
+            entries.append(_generate_entry(ts, signal_strength=signal_strength))
 
         # Advance 5–30 minutes between independent entries
         ts += timedelta(minutes=random.randint(5, 30))
@@ -327,11 +350,14 @@ if __name__ == "__main__":
     parser.add_argument("-o", "--output", type=str, default="data/sample_logs.csv", help="Output path")
     parser.add_argument("--start-date", type=str, default="2025-01-01", help="Start date")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    parser.add_argument("--signal", type=float, default=1.0,
+                        help="Fault signal strength in the sensors, 0 to 1 (default 1.0)")
     args = parser.parse_args()
 
     logs = generate_logs(
         num_entries=args.num_entries,
         start_date=args.start_date,
         seed=args.seed,
+        signal_strength=args.signal,
     )
     save_logs(logs, args.output)
