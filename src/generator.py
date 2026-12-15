@@ -6,9 +6,18 @@ Generates realistic laser cutting / welding machine logs with:
 - Sensor telemetry (power, temperature, gas pressure, beam alignment)
 - Operator notes (unstructured text — the key challenge for LLM analysis)
 - Correlated failure patterns (e.g., temperature drift → beam misalignment → defect)
+
+By default the data is "realistic": the answer is not handed over by any
+single field. Error codes are shared between failure types, often generic
+or missing; a fault's sensor signature varies in strength from event to
+event and overlaps with normal machine-to-machine and shift-to-shift
+variation; operator notes are often vague, blank or a wrong guess.
+`realistic=False` (CLI: --legacy) reproduces the older, easy data exactly,
+where every error code family maps to one failure category.
 """
 
 import csv
+import math
 import random
 import argparse
 from datetime import datetime, timedelta
@@ -176,6 +185,72 @@ WARNING_NOTES = [
     "Filter pressure drop approaching service interval. Ordering replacement.",
 ]
 
+# ---------------------------------------------------------------------------
+# Realism settings (used when realistic=True)
+# ---------------------------------------------------------------------------
+
+# Failure types that share symptoms on a real machine. A fault in one often
+# raises the other's alarms, and operators sometimes blame the wrong one.
+RELATED_CATEGORIES = {
+    "THERMAL": ["ELECTRICAL", "OPTICAL"],
+    "OPTICAL": ["MECHANICAL", "THERMAL"],
+    "PNEUMATIC": ["MATERIAL", "MECHANICAL"],
+    "MECHANICAL": ["OPTICAL", "ELECTRICAL"],
+    "MATERIAL": ["PNEUMATIC", "OPTICAL"],
+    "ELECTRICAL": ["THERMAL", "MECHANICAL"],
+}
+
+# Alarms any failure type can raise (E-1xx family).
+GENERIC_ERROR_CODES = ["E-100", "E-105", "E-110", "E-120"]
+
+# Where a fault event's error code comes from. Must sum to 1.
+ERROR_CODE_MIX = {"own": 0.35, "related": 0.20, "generic": 0.25, "missing": 0.20}
+
+# Where a fault event's operator note comes from. Must sum to 1.
+NOTE_MIX = {"own": 0.50, "related": 0.10, "vague": 0.20, "blank": 0.20}
+
+VAGUE_FAULT_NOTES = [
+    "Machine faulted mid-job. Called maintenance.",
+    "Alarm on the HMI. Reset it and kept running.",
+    "Stopped the job, waiting on a maintenance tech.",
+    "Parts failing QC this batch, cause unknown.",
+    "Same alarm as yesterday. Logged it.",
+    "Machine acting up again. Restarted.",
+    "Cut quality off. Paused production.",
+]
+
+# Chance that a sensor named in a fault's signature actually shows the fault
+# in a given event. Not every event moves every sensor.
+SENSOR_SHOWS_FAULT = 0.75
+
+# Per-event fault strength (fraction of the full fault signature) for
+# single fault events, before scaling by signal_strength.
+FAULT_STRENGTH_RANGE = (0.2, 1.0)
+
+# Gaussian measurement noise, as a fraction of each sensor's normal range width.
+NOISE_FRACTION = 0.08
+
+# Each machine's fixed calibration offset, up to this fraction of the range width.
+MACHINE_BIAS_FRACTION = 0.15
+
+# Day/night ambient swing on temperature, degrees C (peak at mid-afternoon).
+AMBIENT_SWING_C = 4.0
+
+# Material changes the power the job needs (reflective aluminium needs more).
+MATERIAL_POWER_OFFSET_W = {
+    "SS304": 0.0,
+    "SS316": 50.0,
+    "AL6061": 250.0,
+    "AL5052": 200.0,
+    "MILD_STEEL": -150.0,
+    "TITANIUM_GR5": 150.0,
+}
+
+# Chance that a normal reading is a sensor glitch (a spike or a dropout).
+GLITCH_PROBABILITY = 0.01
+
+_SCENARIOS_BY_CATEGORY = {s["category"]: s for s in FAILURE_SCENARIOS}
+
 
 def _pick_severity() -> str:
     """Weighted random severity level."""
@@ -209,12 +284,97 @@ def _sensor_reading(
     return round(val, 2) if "alignment" in name or "coolant" in name else round(val, 1)
 
 
+def _pick(mix: dict) -> str:
+    """Weighted random key from a {key: weight} dict."""
+    return random.choices(list(mix), weights=list(mix.values()))[0]
+
+
+def _make_context() -> dict:
+    """Per-dataset realism state: each machine's fixed sensor offsets."""
+    width = {k: hi - lo for k, (lo, hi) in SENSOR_RANGES.items()}
+    bias = {
+        m: {k: random.uniform(-1, 1) * MACHINE_BIAS_FRACTION * width[k] for k in SENSOR_RANGES}
+        for m in MACHINES
+    }
+    return {"width": width, "bias": bias}
+
+
+def _realistic_reading(
+    name: str,
+    ctx: dict,
+    machine: str,
+    material: str,
+    timestamp: datetime,
+    overrides: dict | None,
+    strength: float,
+) -> float:
+    """
+    A sensor value with machine offset, material and ambient effects, noise
+    and the occasional glitch. A fault moves the reading `strength` of the way
+    toward its fault range, and only in some events.
+    """
+    lo, hi = SENSOR_RANGES[name]
+    width = ctx["width"][name]
+    val = random.uniform(lo, hi) + ctx["bias"][machine][name]
+    if name == "laser_power_w":
+        val += MATERIAL_POWER_OFFSET_W.get(material, 0.0)
+    elif name == "temperature_c":
+        hour = timestamp.hour + timestamp.minute / 60
+        val += AMBIENT_SWING_C * math.sin(2 * math.pi * (hour - 9) / 24)
+
+    if overrides and name in overrides and random.random() < SENSOR_SHOWS_FAULT:
+        flo, fhi = overrides[name]
+        val += strength * (random.uniform(flo, fhi) - val)
+    elif random.random() < GLITCH_PROBABILITY:
+        if random.random() < 0.5:
+            val = 0.0  # dropout
+        else:
+            val += random.choice([-1, 1]) * random.uniform(2, 4) * width  # spike
+
+    val = max(0.0, val + random.gauss(0, NOISE_FRACTION * width))
+    return round(val, 2) if "alignment" in name or "coolant" in name else round(val, 1)
+
+
+def _realistic_code(scenario: dict) -> str:
+    """Error code for a fault event: own, related type's, generic or none."""
+    source = _pick(ERROR_CODE_MIX)
+    if source == "own":
+        return random.choice(scenario["error_codes"])
+    if source == "related":
+        other = _SCENARIOS_BY_CATEGORY[random.choice(RELATED_CATEGORIES[scenario["category"]])]
+        return random.choice(other["error_codes"])
+    if source == "generic":
+        return random.choice(GENERIC_ERROR_CODES)
+    return ""
+
+
+def _realistic_note(scenario: dict) -> str:
+    """Operator note for a fault event: on point, a wrong guess, vague or blank."""
+    source = _pick(NOTE_MIX)
+    if source == "own":
+        return random.choice(scenario["notes"])
+    if source == "related":
+        other = _SCENARIOS_BY_CATEGORY[random.choice(RELATED_CATEGORIES[scenario["category"]])]
+        return random.choice(other["notes"])
+    if source == "vague":
+        return random.choice(VAGUE_FAULT_NOTES)
+    return ""
+
+
 def _generate_entry(
     timestamp: datetime,
     force_scenario: dict | None = None,
     signal_strength: float = 1.0,
+    ctx: dict | None = None,
+    fault_strength: float | None = None,
 ) -> dict:
-    """Generate a single log entry."""
+    """
+    Generate a single log entry.
+
+    With `ctx` (from _make_context) the entry is realistic; without it, the
+    entry follows the legacy rules exactly. `fault_strength` overrides the
+    per-event fault strength in realistic mode (used for bursts).
+    """
     severity = _pick_severity()
     machine = random.choice(MACHINES)
     operator = random.choice(OPERATORS)
@@ -233,14 +393,30 @@ def _generate_entry(
 
     if scenario:
         overrides = scenario["sensor_overrides"]
-        error_code = random.choice(scenario["error_codes"])
-        note = random.choice(scenario["notes"])
+        if ctx is None:
+            error_code = random.choice(scenario["error_codes"])
+            note = random.choice(scenario["notes"])
+        else:
+            error_code = _realistic_code(scenario)
+            note = _realistic_note(scenario)
         if severity == "INFO":
             severity = "ERROR"
     elif severity == "WARNING":
         note = random.choice(WARNING_NOTES)
     else:
         note = random.choice(NORMAL_NOTES)
+
+    if ctx is None:
+        def reading(name):
+            return _sensor_reading(name, overrides, signal_strength)
+    else:
+        if fault_strength is None:
+            fault_strength = signal_strength * random.uniform(*FAULT_STRENGTH_RANGE)
+
+        def reading(name):
+            return _realistic_reading(
+                name, ctx, machine, material, timestamp, overrides, fault_strength
+            )
 
     return {
         "timestamp": timestamp.strftime("%Y-%m-%d %H:%M:%S"),
@@ -251,12 +427,12 @@ def _generate_entry(
         "severity": severity,
         "error_code": error_code,
         "failure_category": scenario["category"] if scenario else "",
-        "laser_power_w": _sensor_reading("laser_power_w", overrides, signal_strength),
-        "temperature_c": _sensor_reading("temperature_c", overrides, signal_strength),
-        "gas_pressure_psi": _sensor_reading("gas_pressure_psi", overrides, signal_strength),
-        "beam_alignment_mm": _sensor_reading("beam_alignment_mm", overrides, signal_strength),
-        "feed_rate_mm_min": _sensor_reading("feed_rate_mm_min", overrides, signal_strength),
-        "coolant_flow_lpm": _sensor_reading("coolant_flow_lpm", overrides, signal_strength),
+        "laser_power_w": reading("laser_power_w"),
+        "temperature_c": reading("temperature_c"),
+        "gas_pressure_psi": reading("gas_pressure_psi"),
+        "beam_alignment_mm": reading("beam_alignment_mm"),
+        "feed_rate_mm_min": reading("feed_rate_mm_min"),
+        "coolant_flow_lpm": reading("coolant_flow_lpm"),
         "operator_notes": note,
     }
 
@@ -264,10 +440,12 @@ def _generate_entry(
 def _generate_correlated_burst(
     start: datetime,
     signal_strength: float = 1.0,
+    ctx: dict | None = None,
 ) -> list[dict]:
     """
     Generate a correlated failure burst: 3-6 entries from the same scenario
-    over 10–60 minutes, simulating a developing problem.
+    over 10–60 minutes, simulating a developing problem. In realistic mode the
+    fault gets stronger over the burst, from about 30% to full strength.
     """
     scenario = random.choice(FAILURE_SCENARIOS)
     count = random.randint(3, 6)
@@ -275,7 +453,17 @@ def _generate_correlated_burst(
     ts = start
     severities = ["WARNING"] + ["ERROR"] * (count - 2) + ["CRITICAL"]
     for i in range(count):
-        entry = _generate_entry(ts, force_scenario=scenario, signal_strength=signal_strength)
+        strength = None
+        if ctx is not None:
+            ramp = 0.3 + 0.7 * i / (count - 1)
+            strength = signal_strength * min(1.0, ramp * random.uniform(0.8, 1.2))
+        entry = _generate_entry(
+            ts,
+            force_scenario=scenario,
+            signal_strength=signal_strength,
+            ctx=ctx,
+            fault_strength=strength,
+        )
         entry["severity"] = severities[min(i, len(severities) - 1)]
         entry["machine_id"] = entries[0]["machine_id"] if entries else entry["machine_id"]
         entries.append(entry)
@@ -289,6 +477,7 @@ def generate_logs(
     burst_probability: float = 0.03,
     seed: int = 42,
     signal_strength: float = 1.0,
+    realistic: bool = True,
 ) -> list[dict]:
     """
     Generate a full dataset of synthetic manufacturing logs.
@@ -299,9 +488,13 @@ def generate_logs(
         burst_probability: Probability of a correlated failure burst at each step.
         seed: Random seed for reproducibility.
         signal_strength: How strongly faults show in the sensors, 0 to 1.
-            1.0 (default) keeps each fault's sensor signature fully distinct;
-            lower values blend fault readings toward normal for a harder
-            benchmark. 1.0 reproduces earlier datasets exactly for a given seed.
+            Lower values blend fault readings toward normal for a harder
+            benchmark.
+        realistic: True (default) shares error codes between failure types,
+            varies fault strength per event, adds machine offsets, ambient
+            swing, noise and glitches, and makes operator notes less reliable.
+            False reproduces the older, easy datasets exactly for a given
+            seed and signal_strength.
 
     Returns:
         List of log entry dictionaries, sorted by timestamp.
@@ -309,16 +502,17 @@ def generate_logs(
     if not 0.0 <= signal_strength <= 1.0:
         raise ValueError(f"signal_strength must be between 0 and 1, got {signal_strength}")
     random.seed(seed)
+    ctx = _make_context() if realistic else None
     entries = []
     ts = datetime.strptime(start_date, "%Y-%m-%d")
 
     while len(entries) < num_entries:
         if random.random() < burst_probability:
-            burst = _generate_correlated_burst(ts, signal_strength)
+            burst = _generate_correlated_burst(ts, signal_strength, ctx)
             entries.extend(burst)
             ts = datetime.strptime(burst[-1]["timestamp"], "%Y-%m-%d %H:%M:%S")
         else:
-            entries.append(_generate_entry(ts, signal_strength=signal_strength))
+            entries.append(_generate_entry(ts, signal_strength=signal_strength, ctx=ctx))
 
         # Advance 5–30 minutes between independent entries
         ts += timedelta(minutes=random.randint(5, 30))
@@ -352,6 +546,8 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--signal", type=float, default=1.0,
                         help="Fault signal strength in the sensors, 0 to 1 (default 1.0)")
+    parser.add_argument("--legacy", action="store_true",
+                        help="Old easy data: each error code family maps to one failure type")
     args = parser.parse_args()
 
     logs = generate_logs(
@@ -359,5 +555,6 @@ if __name__ == "__main__":
         start_date=args.start_date,
         seed=args.seed,
         signal_strength=args.signal,
+        realistic=not args.legacy,
     )
     save_logs(logs, args.output)

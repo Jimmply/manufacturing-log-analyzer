@@ -51,6 +51,7 @@ def cmd_generate(args):
         start_date=args.start_date,
         seed=args.seed,
         signal_strength=args.signal,
+        realistic=not args.legacy,
     )
     save_logs(logs, args.output)
 
@@ -258,7 +259,12 @@ def cmd_baseline(args) -> int:
 def cmd_run(args) -> int:
     """Generate sample data and run full analysis."""
     data_path = Path("data/sample_logs.csv")
-    logs = generate_logs(num_entries=args.num_entries, seed=args.seed, signal_strength=args.signal)
+    logs = generate_logs(
+        num_entries=args.num_entries,
+        seed=args.seed,
+        signal_strength=args.signal,
+        realistic=not args.legacy,
+    )
     save_logs(logs, data_path)
 
     args.input = str(data_path)
@@ -292,6 +298,8 @@ def main():
     gen_parser.add_argument("--seed", type=int, default=42)
     gen_parser.add_argument("--signal", type=float, default=1.0,
                             help="Fault signal strength in the sensors, 0 to 1 (lower is harder)")
+    gen_parser.add_argument("--legacy", action="store_true",
+                            help="Old easy data where each error code family maps to one failure type")
 
     # Analyze
     ana_parser = subparsers.add_parser("analyze", help="Analyze existing logs")
@@ -308,6 +316,8 @@ def main():
     run_parser.add_argument("--seed", type=int, default=42)
     run_parser.add_argument("--signal", type=float, default=1.0,
                             help="Fault signal strength in the sensors, 0 to 1 (lower is harder)")
+    run_parser.add_argument("--legacy", action="store_true",
+                            help="Old easy data where each error code family maps to one failure type")
     _add_llm_args(run_parser)
 
     # Classical ML baseline

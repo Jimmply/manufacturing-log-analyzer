@@ -1,7 +1,9 @@
-"""Tests for the classical ML baseline and the generator's signal_strength knob."""
+"""Tests for the classical ML baseline, the generator's signal_strength knob and the label-leak guard."""
 
+import hashlib
 import json
 import sys
+from collections import defaultdict
 from argparse import Namespace
 from pathlib import Path
 
@@ -27,8 +29,9 @@ from src.parser import (
 )
 
 
-def _windows(seed=42, n=2000, signal=1.0):
-    df = normalize_logs(pd.DataFrame(generate_logs(n, seed=seed, signal_strength=signal)))
+def _windows(seed=42, n=2000, signal=1.0, realistic=True):
+    logs = generate_logs(n, seed=seed, signal_strength=signal, realistic=realistic)
+    df = normalize_logs(pd.DataFrame(logs))
     df = flag_anomalies(compute_sensor_stats(df))
     return get_failure_windows(df)
 
@@ -43,7 +46,8 @@ class TestSignalStrength:
         assert generate_logs(300, seed=3) == generate_logs(300, seed=3, signal_strength=1.0)
 
     def test_zero_signal_keeps_sensors_in_normal_range(self):
-        for entry in generate_logs(500, seed=5, signal_strength=0.0):
+        # Legacy data has no noise or machine offsets, so the range is exact.
+        for entry in generate_logs(500, seed=5, signal_strength=0.0, realistic=False):
             for name, (lo, hi) in SENSOR_RANGES.items():
                 assert lo - 0.01 <= entry[name] <= hi + 0.01, (name, entry[name])
 
@@ -58,7 +62,7 @@ class TestFeatures:
         assert "temperature_c_mean" in feats and "temperature_c_max_z" in feats
         assert not any(k.startswith("code_") for k in feats)
         with_codes = baseline.window_features(windows[0], use_error_codes=True)
-        assert sum(k.startswith("code_") for k in with_codes) == 6
+        assert sum(k.startswith("code_") for k in with_codes) == 7
 
     def test_missing_zscores_give_nan(self):
         window = {"entries": [{"laser_power_w": 2000.0, "error_code": "E-201"}],
@@ -76,11 +80,15 @@ class TestFeatures:
 
 
 class TestEvaluate:
-    def test_strong_signal_is_easy(self, windows):
+    def test_default_data_is_learnable_but_not_trivial(self, windows):
         result = baseline.evaluate_baseline(windows)
-        assert result["accuracy"] >= 0.95
+        assert 0.5 <= result["accuracy"] <= 0.9
         assert result["majority_accuracy"] < 0.3
         assert result["train_windows"] + result["test_windows"] == len(windows)
+
+    def test_legacy_data_is_easy(self):
+        result = baseline.evaluate_baseline(_windows(realistic=False))
+        assert result["accuracy"] >= 0.95
 
     def test_zero_signal_is_near_chance(self):
         result = baseline.evaluate_baseline(_windows(signal=0.0))
@@ -129,6 +137,53 @@ class TestCompareWithLLM:
 
     def test_not_enough_training_data(self, windows):
         assert baseline.compare_with_llm(windows[:3], windows[3:6]) is None
+
+
+def _codes_only_accuracy(windows):
+    """Random forest that sees only error code families: measures the code leak."""
+    labeled = sorted((w for w in windows if baseline.window_label(w)), key=lambda w: w["start"])
+    n_train = round(len(labeled) * 0.7)
+    X, y, truth = baseline.build_dataset(labeled, use_error_codes=True)
+    X = X[[c for c in X.columns if c.startswith("code_")]]
+    model = baseline.make_model().fit(X.iloc[:n_train], y[:n_train])
+    return baseline.score_predictions(list(model.predict(X.iloc[n_train:])), truth[n_train:])["accuracy"]
+
+
+class TestLeakGuard:
+    """No single field may give the failure category away in the default data."""
+
+    SEEDS = (0, 1, 2)
+
+    def test_error_codes_alone_do_not_give_the_answer(self):
+        scores = [_codes_only_accuracy(_windows(seed=s)) for s in self.SEEDS]
+        assert sum(scores) / len(scores) <= 0.65, scores
+        # Sanity check that the guard can fail: legacy codes are a lookup table.
+        assert _codes_only_accuracy(_windows(seed=0, realistic=False)) >= 0.95
+
+    def test_sensors_alone_do_not_give_the_answer(self):
+        scores = [baseline.evaluate_baseline(_windows(seed=s))["accuracy"] for s in self.SEEDS]
+        assert sum(scores) / len(scores) <= 0.90, scores
+
+    def test_no_code_family_belongs_to_one_category(self):
+        families = defaultdict(set)
+        for entry in generate_logs(3000, seed=1):
+            if entry["failure_category"] and entry["error_code"]:
+                families[entry["error_code"][:3]].add(entry["failure_category"])
+        assert families, "no fault rows with codes"
+        for family, cats in families.items():
+            assert len(cats) >= 2, (family, cats)
+
+    def test_some_fault_rows_have_no_code_or_a_vague_note(self):
+        faults = [e for e in generate_logs(3000, seed=1) if e["failure_category"]]
+        no_code = sum(not e["error_code"] for e in faults) / len(faults)
+        no_note = sum(not e["operator_notes"] for e in faults) / len(faults)
+        assert 0.1 < no_code < 0.35 and 0.1 < no_note < 0.35
+
+    def test_legacy_mode_reproduces_old_data(self):
+        # Hashes of the data generated before realistic mode existed.
+        for seed, signal, digest in [(42, 1.0, "070b99ecb58f15d8"), (7, 0.3, "68a07e00fdef41a9")]:
+            logs = generate_logs(2000, seed=seed, signal_strength=signal, realistic=False)
+            assert hashlib.sha256(json.dumps(logs).encode()).hexdigest()[:16] == digest
 
 
 def test_cli_baseline(tmp_path, capsys):

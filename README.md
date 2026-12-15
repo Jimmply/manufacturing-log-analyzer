@@ -12,7 +12,7 @@ Built with real-world manufacturing domain knowledge from analyzing 0.5–1 TB p
 
 ## What It Does
 
-1. **Generates realistic synthetic manufacturing logs** — sensor telemetry, error codes, operator notes with correlated failure patterns (thermal runaway, beam misalignment, gas system failures, etc.)
+1. **Generates realistic synthetic manufacturing logs** — sensor telemetry, error codes, operator notes with correlated failure patterns (thermal runaway, beam misalignment, gas system failures, etc.). No single field gives the failure type away: codes are shared and often missing, sensor signatures vary and overlap, notes are often vague or blank
 2. **Classical analysis pipeline** — rolling statistics, Z-score anomaly detection, failure window clustering, feature extraction
 3. **LLM-powered diagnosis** — sends the highest-priority failure windows (most severe, most events) to the LLM of your choice for root cause classification, severity assessment, and maintenance recommendations
 4. **Fleet-level reporting** — aggregates findings across machines, flags repeat offenders and the dominant failure mode, prioritizes maintenance actions
@@ -27,10 +27,10 @@ Example run on a 2,000-row synthetic fleet log (`seed=42`, 5 machines over about
 | Metric | Value |
 |---|---|
 | Logs ingested | **2,000** rows across 5 machines (LC-01…03, WD-01…02) |
-| Severity breakdown | INFO 45% · WARNING 26% · ERROR 21% · **CRITICAL 7%** |
+| Severity breakdown | INFO 48% · WARNING 24% · ERROR 20% · **CRITICAL 7%** |
 | Failure categories modeled | **6** — Thermal, Optical, Pneumatic, Mechanical, Material, Electrical |
-| Sensor anomaly flags (Z-score > 2.5 vs. prior 24h baseline) | **402** — 81% land on ERROR/CRITICAL rows, catching 57% of them |
-| Failure windows found | **355** — clustered by machine + time proximity (59 with 3+ events) |
+| Sensor anomaly flags (Z-score > 2.5 vs. prior 24h baseline) | **420** — 64% land on ERROR/CRITICAL rows, catching 50% of them |
+| Failure windows found | **357** — clustered by machine + time proximity (42 with 3+ events) |
 | Windows sent to the LLM | Top N by severity and size (`--max-windows`, default 10) |
 | LLM providers supported | 5 — Gemini (free tier) · Groq (free tier) · Ollama (local) · Anthropic · OpenAI |
 
@@ -40,32 +40,52 @@ Each failure window is one LLM call, so the analyzer ranks them and spends the b
 
 An LLM's accuracy means little without a baseline. `python main.py baseline` turns each failure window into 26 numeric features (mean, min, max and largest anomaly Z-score per sensor, plus event count and duration) and trains a random forest on the earlier 70% of windows, then tests it on the later 30%. It needs no API key.
 
-The generator's `--signal` option sets how strongly a fault shows in the sensors: 1.0 is the default data, 0.0 makes fault readings look normal. Accuracy on held-out windows, mean of 5 seeds, 2,000 rows each:
+### The data no longer gives the answer away
+
+Earlier versions of the generator leaked the label. Each error code family belonged to one failure type (E-2xx was always THERMAL), and each failure type had its own sensor range, so a random forest scored 100% from either one alone. A high LLM score on that data proved nothing.
+
+The default data is now built the way real shop logs look:
+
+- **Error codes are shared.** A fault raises its own code 35% of the time, a code of a related failure type 20% (a thermal fault can trip a power alarm), a generic alarm (E-1xx) 25%, and no code 20%.
+- **Sensor signatures vary.** Each fault event has its own strength (a developing fault in a burst starts weak and grows), a sensor named in a fault's signature moves in only 75% of events, and normal readings shift with the machine's calibration offset, the material (aluminium needs more power) and the time of day. Readings carry noise and the odd glitch.
+- **Operator notes are less reliable.** For fault events, half the notes describe the real problem, 10% blame a related failure type, 20% are vague ("Alarm on the HMI. Reset it and kept running.") and 20% are blank.
+
+`--legacy` gives the old easy data, exactly as before for the same seed.
+
+### Results
+
+Accuracy on held-out windows, mean of 5 seeds, 2,000 rows each. Guessing the most common category scores about 20%; chance over 6 categories is 17%.
+
+| Data | Sensors only | Error codes only | Sensors + error codes |
+|---|---|---|---|
+| Legacy (`--legacy`) | 100% | 100% | 100% |
+| **Default** | **75%** | 42% | 77% |
+
+The generator's `--signal` option scales how strongly faults show in the sensors (1.0 is the default, 0.0 makes fault readings look normal):
 
 | `--signal` | Sensors only | Sensors + error codes |
 |---|---|---|
-| 1.0 (default) | **100%** | 100% |
-| 0.5 | 98% | 100% |
-| 0.3 | 91% | 100% |
-| 0.2 | 78% | 100% |
-| 0.1 | 51% | 100% |
-| 0.0 | 18% (chance is 17%) | 100% |
-
-Guessing the most common category scores 10 to 14%.
+| 1.0 (default) | **75%** | 77% |
+| 0.5 | 65% | 71% |
+| 0.3 | 49% | 57% |
+| 0.2 | 40% | 54% |
+| 0.1 | 26% | 45% |
+| 0.0 | 17% | 41% |
 
 What this shows:
 
-- **The default data is easy.** Each failure type has its own sensor signature, so sensor statistics alone classify every held-out window. A high LLM accuracy on the default data is expected, not impressive.
-- **Error codes give the answer away.** In the synthetic data each error code family maps to one category (E-2xx is always THERMAL), so any model that sees codes scores 100%. The baseline leaves codes out unless you pass `--with-codes`. Real logs are messier, so do not expect this there.
-- **Use a lower signal to compare models.** At `--signal 0.2` the sensors-only model drops to about 78%, which leaves room for the LLM to show what it gets from operator notes and reasoning.
+- **The task is learnable but not trivial.** Sensors alone get 3 in 4 windows right, so there is room for an LLM to add something from the operator notes and from reasoning across signals.
+- **Codes help, but are not a lookup table.** Codes alone score 42%, about twice the majority guess. With sensors they add 2 points at full signal and more as the sensor signal gets weaker.
+- **Tests guard the leak.** `tests/test_baseline.py::TestLeakGuard` fails if a codes-only or sensors-only model gets too good on the default data, if any code family belongs to one failure type, or if `--legacy` stops reproducing the old data.
 
 When logs carry labels, `analyze` also trains the baseline on every window the LLM did not see and scores it on the windows the LLM did see. The report shows both numbers side by side.
 
 ```bash
-python main.py generate -n 2000 --signal 0.2 -o data/hard_logs.csv
-python main.py baseline -i data/hard_logs.csv               # sensors only
-python main.py baseline -i data/hard_logs.csv --with-codes  # shows the code leak
-python main.py analyze  -i data/hard_logs.csv -p groq       # LLM vs. baseline, same windows
+python main.py generate -n 2000 -o data/logs.csv
+python main.py baseline -i data/logs.csv                  # sensors only
+python main.py baseline -i data/logs.csv --with-codes     # sensors + error codes
+python main.py analyze  -i data/logs.csv -p groq          # LLM vs. baseline, same windows
+python main.py generate -n 2000 --legacy -o data/old.csv  # the old, leaky data
 ```
 
 ## Architecture
@@ -157,7 +177,7 @@ streamlit run app.py
 | `run` | Generate + analyze in one step | `python main.py run -n 2000 --max-windows 5` |
 | `baseline` | Train and test the ML baseline (no API key) | `python main.py baseline -i data/logs.csv` |
 
-`generate` and `run` take `--signal` (0 to 1, default 1.0) to make fault signatures weaker and the data harder.
+`generate` and `run` take `--signal` (0 to 1, default 1.0) to make fault signatures weaker and the data harder, and `--legacy` for the old easy data.
 
 ## Input Format
 
@@ -205,7 +225,7 @@ The synthetic data generator models six realistic failure types:
 | Material defect | MATERIAL | Power compensation, feed rate changes |
 | Electrical fault | ELECTRICAL | Power loss, temperature drops |
 
-Each scenario includes correlated sensor signatures and realistic operator notes written in natural shop-floor language.
+Each scenario includes correlated sensor signatures and realistic operator notes written in natural shop-floor language. Related scenarios share symptoms and alarms (thermal and electrical, optical and mechanical, pneumatic and material), as they do on a real machine.
 
 ## Tests
 
@@ -241,7 +261,7 @@ manufacturing-log-analyzer/
 ├── tests/
 │   ├── test_parser.py           # Parsing, anomalies, prioritization
 │   ├── test_analyzer.py         # LLM layer with fake backends
-│   ├── test_baseline.py         # ML baseline + generator signal knob
+│   ├── test_baseline.py         # ML baseline, signal knob, label-leak guard
 │   └── test_report_and_cli.py   # Report + end-to-end CLI run
 └── data/                # Generated data (gitignored)
 ```
