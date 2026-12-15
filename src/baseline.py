@@ -7,11 +7,12 @@ window into a row of numeric features (per-sensor mean/min/max and the
 largest anomaly Z-score from the rolling baseline) and fits a random forest
 to predict the window's failure category.
 
-By default the features use sensor data only. Error codes and operator
-notes are left out on purpose: in the synthetic data each error code family
-maps to exactly one category (E-2xx is always THERMAL), so a model that sees
-codes is a lookup table, not a diagnosis. Pass `use_error_codes=True` to
-measure that effect.
+By default the features use sensor data only, and operator notes are never
+used. Pass `use_error_codes=True` to add error code families. In the default
+(realistic) synthetic data codes are shared between failure types, often
+generic (E-1xx) or missing, so they help without giving the answer away. In
+the legacy data each family maps to exactly one category (E-2xx is always
+THERMAL), so a model that sees codes there is a lookup table.
 
 Needs scikit-learn (`pip install scikit-learn`).
 """
@@ -57,7 +58,7 @@ def window_features(window: dict, use_error_codes: bool = False) -> dict:
     Per sensor: mean, min and max over the window's events, plus the largest
     absolute Z-score (needs flag_anomalies(); NaN if it wasn't run). Also the
     event count and duration. With `use_error_codes`, adds one 0/1 column per
-    error code family (the digit after "E-").
+    error code family (the digit after "E-", 1 to 7).
     """
     entries = window["entries"]
     feats = {
@@ -74,7 +75,7 @@ def window_features(window: dict, use_error_codes: bool = False) -> dict:
         feats[f"{col}_max_z"] = float(np.nanmax(np.abs(zs))) if not np.all(np.isnan(zs)) else np.nan
     if use_error_codes:
         families = {_code_family(e.get("error_code", "")) for e in entries}
-        for digit in "234567":
+        for digit in "1234567":
             feats[f"code_E{digit}xx"] = float(digit in families)
     return feats
 
