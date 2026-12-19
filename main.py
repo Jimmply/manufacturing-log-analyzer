@@ -138,8 +138,10 @@ def cmd_analyze(args) -> int:
         # Same windows, classical model trained on all the other windows
         ranked = rank_failure_windows(windows)
         try:
+            # Same inputs the LLM gets: sensors, error codes and operator notes
             comparison = ml_baseline.compare_with_llm(
-                ranked[: len(prepared)], ranked[len(prepared):], diagnoses
+                ranked[: len(prepared)], ranked[len(prepared):], diagnoses,
+                use_error_codes=True, use_notes=True,
             )
         except ImportError:
             comparison = None
@@ -223,6 +225,7 @@ def cmd_baseline(args) -> int:
             windows,
             test_fraction=args.test_fraction,
             use_error_codes=args.with_codes,
+            use_notes=args.with_notes,
         )
     except ImportError as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -231,7 +234,9 @@ def cmd_baseline(args) -> int:
         print(f"Error: {e}", file=sys.stderr)
         return 1
 
-    features = "sensors + error codes" if args.with_codes else "sensors only"
+    parts = ["sensors"] + (["error codes"] if args.with_codes else []) \
+        + (["operator notes"] if args.with_notes else [])
+    features = " + ".join(parts) if len(parts) > 1 else "sensors only"
     print(f"ML baseline: random forest, {features}")
     print(
         f"  Train on the first {result['train_windows']} windows, "
@@ -329,6 +334,8 @@ def main():
                              help="Share of the latest windows held out for testing (default 0.3)")
     base_parser.add_argument("--with-codes", action="store_true",
                              help="Also use error code families as features")
+    base_parser.add_argument("--with-notes", action="store_true",
+                             help="Also use operator notes (TF-IDF words and word pairs)")
     base_parser.add_argument("-o", "--output", type=str, default=None,
                              help="Optional path for a JSON file with the results")
 

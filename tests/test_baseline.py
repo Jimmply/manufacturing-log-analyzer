@@ -79,6 +79,44 @@ class TestFeatures:
         assert baseline.window_label({"entries": [{"failure_category": ""}]}) is None
 
 
+class TestNotes:
+    def test_window_notes_joins_and_skips_blanks(self):
+        window = {"entries": [{"operator_notes": " Lens dirty. "}, {"operator_notes": ""},
+                              {"operator_notes": None}, {"operator_notes": "Cleaned it."}]}
+        assert baseline.window_notes(window) == "Lens dirty. Cleaned it."
+        assert baseline.window_notes({"entries": []}) == ""
+
+    def test_notes_column_only_when_asked(self, windows):
+        X, _, _ = baseline.build_dataset(windows[:20])
+        assert baseline.NOTES_COL not in X.columns
+        X, _, _ = baseline.build_dataset(windows[:20], use_notes=True)
+        assert all(isinstance(t, str) for t in X[baseline.NOTES_COL])
+
+    def test_evaluate_with_notes(self, windows):
+        result = baseline.evaluate_baseline(windows, use_error_codes=True, use_notes=True)
+        assert result["use_notes"] is True
+        assert result["majority_accuracy"] < result["accuracy"] <= 1.0
+        names = [name for name, _ in baseline.evaluate_baseline(
+            windows, use_notes=True, top_features=50)["top_features"]]
+        assert any(n.startswith("note: ") for n in names)
+        assert any(n.endswith("_max_z") for n in names)
+
+    def test_vocabulary_comes_from_training_windows_only(self):
+        train = [{"entries": [{"operator_notes": f"nozzle clogged {i % 2}", "failure_category": c,
+                               "temperature_c": 30.0 + i}], "event_count": 1, "duration_minutes": 0}
+                 for i, c in enumerate(["PNEUMATIC", "OPTICAL"] * 10)]
+        for i, w in enumerate(train):
+            w["entries"][0]["operator_notes"] = "nozzle clogged" if i % 2 == 0 else "lens dirty"
+        target = [{"entries": [{"operator_notes": "zebra unicorn"}], "event_count": 1,
+                   "duration_minutes": 0}]
+        model_preds = baseline.predict_windows(train, target, use_notes=True)
+        assert model_preds is not None and model_preds[0] in {"PNEUMATIC", "OPTICAL"}
+        X, y, _ = baseline.build_dataset(train, use_notes=True)
+        model = baseline.make_model(use_notes=True).fit(X, y)
+        vocab = model[0].named_transformers_["notes"].vocabulary_
+        assert "nozzle" in vocab and "zebra" not in vocab
+
+
 class TestEvaluate:
     def test_default_data_is_learnable_but_not_trivial(self, windows):
         result = baseline.evaluate_baseline(windows)
@@ -98,9 +136,9 @@ class TestEvaluate:
         seen = {}
         real = baseline.build_dataset
 
-        def spy(ws, use_error_codes=False):
+        def spy(ws, use_error_codes=False, use_notes=False):
             seen["starts"] = [w["start"] for w in ws]
-            return real(ws, use_error_codes)
+            return real(ws, use_error_codes, use_notes)
 
         monkeypatch.setattr(baseline, "build_dataset", spy)
         baseline.evaluate_baseline(windows)
@@ -128,6 +166,8 @@ class TestCompareWithLLM:
         result = baseline.compare_with_llm(target, ranked[5:], [diag(False)] * 4 + [diag(True)])
         assert result["scored"] == 4
         assert result["train_windows"] == len(ranked) - 5
+        full = baseline.compare_with_llm(target, ranked[5:], use_error_codes=True, use_notes=True)
+        assert full["scored"] == 5 and full["use_notes"] is True
 
     def test_prepared_windows_line_up(self, windows):
         # main.cmd_analyze relies on prepare_for_llm using the same ranking.
@@ -189,14 +229,22 @@ class TestLeakGuard:
 def test_cli_baseline(tmp_path, capsys):
     csv = save_logs(generate_logs(1000, seed=11, signal_strength=0.3), tmp_path / "logs.csv")
     out = tmp_path / "baseline.json"
-    args = Namespace(input=str(csv), test_fraction=0.3, with_codes=False, output=str(out))
+    args = Namespace(input=str(csv), test_fraction=0.3, with_codes=False, with_notes=False,
+                     output=str(out))
     assert main.cmd_baseline(args) == 0
     assert "chronological split" in capsys.readouterr().out
     data = json.loads(out.read_text())
     assert 0.0 <= data["accuracy"] <= 1.0
     assert data["use_error_codes"] is False
+    assert data["use_notes"] is False
+
+    args = Namespace(input=str(csv), test_fraction=0.3, with_codes=True, with_notes=True,
+                     output=None)
+    assert main.cmd_baseline(args) == 0
+    assert "sensors + error codes + operator notes" in capsys.readouterr().out
 
 
 def test_cli_baseline_missing_file(tmp_path):
-    args = Namespace(input=str(tmp_path / "nope.csv"), test_fraction=0.3, with_codes=False, output=None)
+    args = Namespace(input=str(tmp_path / "nope.csv"), test_fraction=0.3, with_codes=False,
+                     with_notes=False, output=None)
     assert main.cmd_baseline(args) == 1
