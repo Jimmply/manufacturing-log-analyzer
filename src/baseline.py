@@ -7,8 +7,10 @@ window into a row of numeric features (per-sensor mean/min/max and the
 largest anomaly Z-score from the rolling baseline) and fits a random forest
 to predict the window's failure category.
 
-By default the features use sensor data only, and operator notes are never
-used. Pass `use_error_codes=True` to add error code families. In the default
+By default the features use sensor data only. Pass `use_error_codes=True` to
+add error code families, and `use_notes=True` to add the operator notes as
+TF-IDF word and word-pair features. With both, the model sees the same
+information the LLM gets, so it is the fair bar for the LLM to beat. In the default
 (realistic) synthetic data codes are shared between failure types, often
 generic (E-1xx) or missing, so they help without giving the answer away. In
 the legacy data each family maps to exactly one category (E-2xx is always
@@ -23,6 +25,8 @@ import numpy as np
 import pandas as pd
 
 from .parser import SENSOR_COLS
+
+NOTES_COL = "notes_text"
 
 CATEGORIES = ["THERMAL", "OPTICAL", "PNEUMATIC", "MECHANICAL", "MATERIAL", "ELECTRICAL"]
 
@@ -94,35 +98,65 @@ def _code_family(code) -> str:
     return ""
 
 
+def window_notes(window: dict) -> str:
+    """All operator notes of a window's events, joined into one text."""
+    notes = (e.get("operator_notes", "") for e in window.get("entries", []))
+    return " ".join(n.strip() for n in notes if isinstance(n, str) and n.strip())
+
+
 def build_dataset(
     windows: list[dict],
     use_error_codes: bool = False,
+    use_notes: bool = False,
 ) -> tuple[pd.DataFrame, list[str | None], list[list[str]]]:
     """
     Feature matrix, training labels and full label sets for a list of windows.
+
+    With `use_notes`, the matrix gets one text column (NOTES_COL) that
+    make_model(use_notes=True) turns into TF-IDF features.
 
     Unlabeled windows are kept (label None) so the rows stay aligned with
     `windows`; filter them before training.
     """
     rows = [window_features(w, use_error_codes) for w in windows]
     X = pd.DataFrame(rows)
+    if use_notes:
+        X[NOTES_COL] = [window_notes(w) for w in windows]
     labels = [window_label(w) for w in windows]
     truth = [_window_categories(w) for w in windows]
     return X, labels, truth
 
 
-def make_model(random_state: int = 0):
-    """Median imputation + random forest. Small, robust, no scaling needed."""
+def make_model(random_state: int = 0, use_notes: bool = False):
+    """
+    Median imputation + random forest. Small, robust, no scaling needed.
+
+    With `use_notes`, the NOTES_COL text column goes through a TF-IDF
+    vectorizer (words and word pairs seen in at least 2 training windows),
+    fitted on the training windows only, and every other column through the
+    imputer.
+    """
     try:
+        from sklearn.compose import ColumnTransformer, make_column_selector
         from sklearn.ensemble import RandomForestClassifier
+        from sklearn.feature_extraction.text import TfidfVectorizer
         from sklearn.impute import SimpleImputer
         from sklearn.pipeline import make_pipeline
     except ImportError as e:  # pragma: no cover - depends on the environment
         raise ImportError(
             "The ML baseline needs scikit-learn. Install it with: pip install scikit-learn"
         ) from e
+    imputer = SimpleImputer(strategy="median", keep_empty_features=True)
+    if use_notes:
+        prep = ColumnTransformer([
+            ("notes", TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True,
+                                      stop_words="english"), NOTES_COL),
+            ("numeric", imputer, make_column_selector(pattern=f"^(?!{NOTES_COL}$)")),
+        ])
+    else:
+        prep = imputer
     return make_pipeline(
-        SimpleImputer(strategy="median", keep_empty_features=True),
+        prep,
         RandomForestClassifier(
             n_estimators=300,
             min_samples_leaf=2,
@@ -164,6 +198,7 @@ def evaluate_baseline(
     use_error_codes: bool = False,
     random_state: int = 0,
     top_features: int = 8,
+    use_notes: bool = False,
 ) -> dict:
     """
     Train on the earlier windows and test on the later ones (chronological
@@ -186,11 +221,11 @@ def evaluate_baseline(
             f"got {len(labeled)} labeled window(s)."
         )
 
-    X, y, truth = build_dataset(labeled, use_error_codes)
+    X, y, truth = build_dataset(labeled, use_error_codes, use_notes)
     X_train, y_train = X.iloc[:n_train], y[:n_train]
     X_test, truth_test = X.iloc[n_train:], truth[n_train:]
 
-    model = make_model(random_state).fit(X_train, y_train)
+    model = make_model(random_state, use_notes).fit(X_train, y_train)
     predictions = list(model.predict(X_test))
     result = score_predictions(predictions, truth_test)
 
@@ -198,8 +233,9 @@ def evaluate_baseline(
     reference = score_predictions([majority] * len(truth_test), truth_test)
 
     forest = model[-1]
+    names = [_feature_name(n) for n in model[0].get_feature_names_out()]
     importances = sorted(
-        zip(X.columns, forest.feature_importances_), key=lambda kv: -kv[1]
+        zip(names, forest.feature_importances_), key=lambda kv: -kv[1]
     )[:top_features]
 
     result.update({
@@ -209,9 +245,17 @@ def evaluate_baseline(
         "majority_class": majority,
         "majority_accuracy": reference["accuracy"],
         "use_error_codes": use_error_codes,
+        "use_notes": use_notes,
         "top_features": [(name, round(float(imp), 3)) for name, imp in importances],
     })
     return result
+
+
+def _feature_name(name: str) -> str:
+    """'notes__nozzle' -> 'note: "nozzle"', 'numeric__x' -> 'x'."""
+    if name.startswith("notes__"):
+        return f'note: "{name[len("notes__"):]}"'
+    return name.removeprefix("numeric__")
 
 
 def predict_windows(
@@ -219,6 +263,7 @@ def predict_windows(
     target_windows: list[dict],
     use_error_codes: bool = False,
     random_state: int = 0,
+    use_notes: bool = False,
 ) -> list[str] | None:
     """
     Fit on `train_windows` (labeled ones only) and predict a category for each
@@ -231,10 +276,10 @@ def predict_windows(
     train = [w for w in train_windows if window_label(w)]
     if len(train) < 10 or not target_windows:
         return None
-    X_train, y_train, _ = build_dataset(train, use_error_codes)
-    X_target, _, _ = build_dataset(target_windows, use_error_codes)
+    X_train, y_train, _ = build_dataset(train, use_error_codes, use_notes)
+    X_target, _, _ = build_dataset(target_windows, use_error_codes, use_notes)
     X_target = X_target.reindex(columns=X_train.columns)
-    model = make_model(random_state).fit(X_train, y_train)
+    model = make_model(random_state, use_notes).fit(X_train, y_train)
     return list(model.predict(X_target))
 
 
@@ -244,6 +289,7 @@ def compare_with_llm(
     diagnoses: list | None = None,
     use_error_codes: bool = False,
     random_state: int = 0,
+    use_notes: bool = False,
 ) -> dict | None:
     """
     Score the baseline on the exact windows the LLM analyzed, so the two
@@ -255,7 +301,9 @@ def compare_with_llm(
     evaluate_diagnoses(). Returns None if the baseline can't be trained or no
     window can be scored.
     """
-    predictions = predict_windows(other_windows, llm_windows, use_error_codes, random_state)
+    predictions = predict_windows(
+        other_windows, llm_windows, use_error_codes, random_state, use_notes
+    )
     if predictions is None:
         return None
     preds, truth = [], []
@@ -272,4 +320,5 @@ def compare_with_llm(
     result = score_predictions(preds, truth)
     result["train_windows"] = sum(1 for w in other_windows if window_label(w))
     result["use_error_codes"] = use_error_codes
+    result["use_notes"] = use_notes
     return result

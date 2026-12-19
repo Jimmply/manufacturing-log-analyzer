@@ -17,7 +17,7 @@ Built with real-world manufacturing domain knowledge from analyzing 0.5–1 TB p
 3. **LLM-powered diagnosis** — sends the highest-priority failure windows (most severe, most events) to the LLM of your choice for root cause classification, severity assessment, and maintenance recommendations
 4. **Fleet-level reporting** — aggregates findings across machines, flags repeat offenders and the dominant failure mode, prioritizes maintenance actions
 5. **Accuracy scoring** — when logs carry a `failure_category` label (the synthetic data does), the LLM's classifications are scored against it, so you can compare providers and models with a number instead of a hunch
-6. **Classical ML baseline** — a random forest trained on per-window sensor features, scored on the same windows as the LLM, so the LLM has a bar to beat
+6. **Classical ML baseline** — a random forest on per-window sensor features, error codes and operator notes (TF-IDF), scored on the same windows as the LLM, so the LLM has a fair bar to beat
 7. **Interactive dashboard** — Streamlit UI for exploring sensor trends, failure windows, and LLM analysis results
 
 ## Results at a Glance
@@ -38,7 +38,7 @@ Each failure window is one LLM call, so the analyzer ranks them and spends the b
 
 ## ML Baseline: How Hard Is This Data?
 
-An LLM's accuracy means little without a baseline. `python main.py baseline` turns each failure window into 26 numeric features (mean, min, max and largest anomaly Z-score per sensor, plus event count and duration) and trains a random forest on the earlier 70% of windows, then tests it on the later 30%. It needs no API key.
+An LLM's accuracy means little without a baseline. `python main.py baseline` turns each failure window into 26 numeric features (mean, min, max and largest anomaly Z-score per sensor, plus event count and duration) and trains a random forest on the earlier 70% of windows, then tests it on the later 30%. It needs no API key. `--with-codes` adds error code families, and `--with-notes` adds the operator notes as TF-IDF word and word-pair features (vocabulary learned from the training windows only). With both, the model sees the same inputs as the LLM.
 
 ### The data no longer gives the answer away
 
@@ -54,36 +54,42 @@ The default data is now built the way real shop logs look:
 
 ### Results
 
-Accuracy on held-out windows, mean of 5 seeds, 2,000 rows each. Guessing the most common category scores about 20%; chance over 6 categories is 17%.
+Accuracy on held-out windows, mean of 5 seeds (0 to 4), 2,000 rows each. Guessing the most common category scores about 20%; chance over 6 categories is 17%.
 
-| Data | Sensors only | Error codes only | Sensors + error codes |
-|---|---|---|---|
-| Legacy (`--legacy`) | 100% | 100% | 100% |
-| **Default** | **75%** | 42% | 77% |
+| Data | Sensors only | Sensors + codes | Sensors + notes | **Sensors + codes + notes** |
+|---|---|---|---|---|
+| Legacy (`--legacy`) | 100% | 100% | 100% | 100% |
+| **Default** | 75% | 77% | 81% | **83%** |
+
+On their own, error codes score 42% and operator notes 56% (16% of windows have only blank notes).
 
 The generator's `--signal` option scales how strongly faults show in the sensors (1.0 is the default, 0.0 makes fault readings look normal):
 
-| `--signal` | Sensors only | Sensors + error codes |
-|---|---|---|
-| 1.0 (default) | **75%** | 77% |
-| 0.5 | 65% | 71% |
-| 0.3 | 49% | 57% |
-| 0.2 | 40% | 54% |
-| 0.1 | 26% | 45% |
-| 0.0 | 17% | 41% |
+| `--signal` | Sensors only | Sensors + codes | Sensors + notes | Sensors + codes + notes |
+|---|---|---|---|---|
+| 1.0 (default) | 75% | 77% | 81% | **83%** |
+| 0.5 | 65% | 71% | 75% | 78% |
+| 0.3 | 49% | 57% | 67% | 71% |
+| 0.2 | 40% | 54% | 64% | 70% |
+| 0.1 | 25% | 45% | 58% | 66% |
+| 0.0 | 17% | 41% | 58% | 65% |
 
 What this shows:
 
-- **The task is learnable but not trivial.** Sensors alone get 3 in 4 windows right, so there is room for an LLM to add something from the operator notes and from reasoning across signals.
-- **Codes help, but are not a lookup table.** Codes alone score 42%, about twice the majority guess. With sensors they add 2 points at full signal and more as the sensor signal gets weaker.
+- **The task is learnable but not trivial.** Sensors alone get 3 in 4 windows right.
+- **The fair bar for the LLM is 83%, not 75%.** The LLM reads sensors, error codes and operator notes. A random forest given the same three inputs scores 83%, so an LLM below that is not earning its cost on this data.
+- **Notes carry the most information after the sensors.** They add 6 points at full signal, and much more when the sensor signal is weak: at `--signal 0.1` they lift the model from 45% to 66%.
+- **Codes help, but are not a lookup table.** Codes alone score 42%, about twice the majority guess.
+- **Caveat on notes:** the synthetic notes come from a fixed set of phrases, so a word-count model finds them easily. Real operator notes have typos, shorthand and mixed languages, where an LLM should do better than TF-IDF. This benchmark can't show that yet.
 - **Tests guard the leak.** `tests/test_baseline.py::TestLeakGuard` fails if a codes-only or sensors-only model gets too good on the default data, if any code family belongs to one failure type, or if `--legacy` stops reproducing the old data.
 
-When logs carry labels, `analyze` also trains the baseline on every window the LLM did not see and scores it on the windows the LLM did see. The report shows both numbers side by side.
+When logs carry labels, `analyze` also trains the baseline (sensors + codes + notes, the LLM's own inputs) on every window the LLM did not see and scores it on the windows the LLM did see. The report shows both numbers side by side.
 
 ```bash
 python main.py generate -n 2000 -o data/logs.csv
 python main.py baseline -i data/logs.csv                  # sensors only
 python main.py baseline -i data/logs.csv --with-codes     # sensors + error codes
+python main.py baseline -i data/logs.csv --with-codes --with-notes   # same inputs as the LLM
 python main.py analyze  -i data/logs.csv -p groq          # LLM vs. baseline, same windows
 python main.py generate -n 2000 --legacy -o data/old.csv  # the old, leaky data
 ```
