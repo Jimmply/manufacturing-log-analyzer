@@ -20,6 +20,7 @@ Needs scikit-learn (`pip install scikit-learn`).
 """
 
 from collections import Counter
+from typing import cast
 
 import numpy as np
 import pandas as pd
@@ -148,11 +149,18 @@ def make_model(random_state: int = 0, use_notes: bool = False):
         ) from e
     imputer = SimpleImputer(strategy="median", keep_empty_features=True)
     if use_notes:
-        prep = ColumnTransformer([
-            ("notes", TfidfVectorizer(ngram_range=(1, 2), min_df=2, sublinear_tf=True,
-                                      stop_words="english"), NOTES_COL),
-            ("numeric", imputer, make_column_selector(pattern=f"^(?!{NOTES_COL}$)")),
-        ])
+        prep = ColumnTransformer(
+            [
+                (
+                    "notes",
+                    TfidfVectorizer(
+                        ngram_range=(1, 2), min_df=2, sublinear_tf=True, stop_words="english"
+                    ),
+                    NOTES_COL,
+                ),
+                ("numeric", imputer, make_column_selector(pattern=f"^(?!{NOTES_COL}$)")),
+            ]
+        )
     else:
         prep = imputer
     return make_pipeline(
@@ -174,7 +182,7 @@ def score_predictions(predictions: list[str], truth: list[list[str]]) -> dict:
     correct = 0
     confusion: Counter = Counter()
     per_class: dict[str, list[int]] = {}
-    for pred, cats in zip(predictions, truth):
+    for pred, cats in zip(predictions, truth, strict=False):
         hit = pred in cats
         correct += hit
         actual = pred if hit else cats[0]
@@ -229,32 +237,34 @@ def evaluate_baseline(
     predictions = list(model.predict(X_test))
     result = score_predictions(predictions, truth_test)
 
-    majority = Counter(y_train).most_common(1)[0][0]
+    majority = cast(str, Counter(y_train).most_common(1)[0][0])  # labeled windows only
     reference = score_predictions([majority] * len(truth_test), truth_test)
 
     forest = model[-1]
     names = [_feature_name(n) for n in model[0].get_feature_names_out()]
     importances = sorted(
-        zip(names, forest.feature_importances_), key=lambda kv: -kv[1]
+        zip(names, forest.feature_importances_, strict=False), key=lambda kv: -kv[1]
     )[:top_features]
 
-    result.update({
-        "train_windows": n_train,
-        "test_windows": n_test,
-        "mixed_windows": sum(len(set(t)) > 1 for t in truth),
-        "majority_class": majority,
-        "majority_accuracy": reference["accuracy"],
-        "use_error_codes": use_error_codes,
-        "use_notes": use_notes,
-        "top_features": [(name, round(float(imp), 3)) for name, imp in importances],
-    })
+    result.update(
+        {
+            "train_windows": n_train,
+            "test_windows": n_test,
+            "mixed_windows": sum(len(set(t)) > 1 for t in truth),
+            "majority_class": majority,
+            "majority_accuracy": reference["accuracy"],
+            "use_error_codes": use_error_codes,
+            "use_notes": use_notes,
+            "top_features": [(name, round(float(imp), 3)) for name, imp in importances],
+        }
+    )
     return result
 
 
 def _feature_name(name: str) -> str:
     """'notes__nozzle' -> 'note: "nozzle"', 'numeric__x' -> 'x'."""
     if name.startswith("notes__"):
-        return f'note: "{name[len("notes__"):]}"'
+        return f'note: "{name[len("notes__") :]}"'
     return name.removeprefix("numeric__")
 
 
@@ -307,7 +317,7 @@ def compare_with_llm(
     if predictions is None:
         return None
     preds, truth = [], []
-    for i, (pred, window) in enumerate(zip(predictions, llm_windows)):
+    for i, (pred, window) in enumerate(zip(predictions, llm_windows, strict=False)):
         cats = _window_categories(window)
         if not cats:
             continue

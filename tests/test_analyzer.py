@@ -79,7 +79,9 @@ class TestExtractJson:
         assert extract_json('```json\n{"a": 1}\n```') == {"a": 1}
 
     def test_surrounded_by_prose(self):
-        assert extract_json('Sure! Here it is:\n{"a": {"b": 2}}\nHope that helps.') == {"a": {"b": 2}}
+        assert extract_json('Sure! Here it is:\n{"a": {"b": 2}}\nHope that helps.') == {
+            "a": {"b": 2}
+        }
 
     @pytest.mark.parametrize("bad", ["", "no json here", "[1, 2]", "{broken"])
     def test_invalid(self, bad):
@@ -189,7 +191,9 @@ class TestFleetSummary:
 
 class TestPatternsAndEvaluation:
     def _diag(self, machine, mode, failed=False):
-        return DiagnosisResult(machine, "s", "e", "rc", mode, 0.5, "HIGH", [], [], [], "", {}, failed)
+        return DiagnosisResult(
+            machine, "s", "e", "rc", mode, 0.5, "HIGH", [], [], [], "", {}, failed
+        )
 
     def test_recurring_patterns_ignore_failed(self):
         diags = [
@@ -255,7 +259,9 @@ class TestOpenAIJsonModeFallback:
                 return type("R", (), {"choices": [choice]})
 
         backend = OpenAICompatibleBackend.__new__(OpenAICompatibleBackend)
-        backend.client = type("Client", (), {"chat": type("Chat", (), {"completions": Completions()})})
+        backend.client = type(
+            "Client", (), {"chat": type("Chat", (), {"completions": Completions()})}
+        )
         backend.model = "m"
         backend.json_mode = True
         return backend, calls

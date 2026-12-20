@@ -1,12 +1,22 @@
-# 🔧 Manufacturing Log Analyzer
+# Manufacturing Log Analyzer
 
-**LLM-powered diagnostics for laser cutting & welding environments.**
+[![CI](https://github.com/Jimmply/manufacturing-log-analyzer/actions/workflows/ci.yml/badge.svg)](https://github.com/Jimmply/manufacturing-log-analyzer/actions/workflows/ci.yml)
+[![Python 3.10 | 3.11 | 3.12](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)](#quick-start)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Code style: Ruff](https://img.shields.io/badge/code%20style-ruff-261230)](https://github.com/astral-sh/ruff)
+[![Checked with mypy](https://img.shields.io/badge/types-mypy-2a6db2)](https://mypy-lang.org/)
+
+**LLM-powered diagnostics for laser cutting and welding machines, measured against a classical ML baseline.**
 
 An end-to-end tool that combines traditional data science (time-series analysis, anomaly detection, feature engineering) with LLM-powered root cause analysis to transform raw machine logs into actionable maintenance recommendations.
 
 Supports multiple LLM providers out of the box — including **free options** (Gemini, Groq, Ollama) — so you can run the full pipeline without spending anything.
 
 Built with real-world manufacturing domain knowledge from analyzing 0.5–1 TB production datasets in laser cutting environments.
+
+**Key result:** on a benchmark built so that no single field gives the answer away, a random forest that reads the same inputs as the LLM (sensors, error codes and operator notes) scores **83%** on held-out failure windows, against 20% for a majority guess. That is the bar an LLM has to beat to earn its cost. [Details below.](#ml-baseline-how-hard-is-this-data)
+
+![Baseline accuracy by input and by sensor signal strength](docs/results.png)
 
 ---
 
@@ -53,6 +63,8 @@ The default data is now built the way real shop logs look:
 `--legacy` gives the old easy data, exactly as before for the same seed.
 
 ### Results
+
+The figure at the top of this page shows these tables; `docs/make_results_figure.py` redraws it.
 
 Accuracy on held-out windows, mean of 5 seeds (0 to 4), 2,000 rows each. Guessing the most common category scores about 20%; chance over 6 categories is 17%.
 
@@ -116,7 +128,7 @@ cd manufacturing-log-analyzer
 pip install -r requirements.txt
 ```
 
-### 2. Set Up an LLM Provider (pick one — all free options work great)
+### 2. Set Up an LLM Provider (pick one; three are free)
 
 **Option A: Google Gemini (easiest, free)**
 ```bash
@@ -173,6 +185,8 @@ Each analysis writes three files to the output folder: `diagnostic_report.md` (t
 ```bash
 streamlit run app.py
 ```
+
+![Streamlit dashboard: severity by machine and failure categories](docs/dashboard.png)
 
 ## CLI Commands
 
@@ -233,13 +247,18 @@ The synthetic data generator models six realistic failure types:
 
 Each scenario includes correlated sensor signatures and realistic operator notes written in natural shop-floor language. Related scenarios share symptoms and alarms (thermal and electrical, optical and mechanical, pneumatic and material), as they do on a real machine.
 
-## Tests
+## Development
 
 ```bash
-pytest tests/ -v
+pip install -r requirements-dev.txt
+pytest                      # all tests, with fake LLM backends
+pytest --cov                # with a coverage report
+ruff check . && ruff format --check .
+mypy
+pre-commit install          # optional: run ruff on every commit
 ```
 
-The tests use fake LLM backends, so they need no API keys or provider SDKs (just pandas, numpy, scikit-learn and pytest).
+The tests use fake LLM backends, so they need no API keys or provider SDKs. CI runs lint, format and type checks, and the tests with coverage on Python 3.10, 3.11 and 3.12, for every pull request.
 
 ## Tech Stack
 
@@ -247,7 +266,7 @@ The tests use fake LLM backends, so they need no API keys or provider SDKs (just
 - **scikit-learn** — random forest baseline with a chronological train/test split
 - **LLM integration** — Provider-agnostic design supporting Gemini (free), Groq (free), Ollama (local), Anthropic, OpenAI
 - **Streamlit + Plotly** — interactive dashboard
-- **pytest** — testing
+- **pytest, Ruff, mypy** — tests, lint and formatting, type checks (all in CI)
 
 ## Project Structure
 
@@ -255,8 +274,11 @@ The tests use fake LLM backends, so they need no API keys or provider SDKs (just
 manufacturing-log-analyzer/
 ├── main.py              # CLI entry point
 ├── app.py               # Streamlit dashboard
-├── requirements.txt
+├── requirements.txt     # runtime dependencies
+├── requirements-dev.txt # tests, lint, type checks
+├── pyproject.toml       # Ruff, pytest, coverage and mypy settings
 ├── .env.example
+├── docs/                # figures and the script that draws results.png
 ├── src/
 │   ├── __init__.py
 │   ├── generator.py     # Synthetic log generation
@@ -274,4 +296,4 @@ manufacturing-log-analyzer/
 
 ## License
 
-MIT
+[MIT](LICENSE)

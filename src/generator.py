@@ -16,12 +16,13 @@ variation; operator notes are often vague, blank or a wrong guess.
 where every error code family maps to one failure category.
 """
 
+import argparse
 import csv
 import math
 import random
-import argparse
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -53,7 +54,7 @@ SENSOR_RANGES = {
 # Failure scenarios with correlated sensor drift + operator notes
 # ---------------------------------------------------------------------------
 
-FAILURE_SCENARIOS = [
+FAILURE_SCENARIOS: list[dict[str, Any]] = [
     {
         "name": "thermal_runaway",
         "category": "THERMAL",
@@ -249,7 +250,7 @@ MATERIAL_POWER_OFFSET_W = {
 # Chance that a normal reading is a sensor glitch (a spike or a dropout).
 GLITCH_PROBABILITY = 0.01
 
-_SCENARIOS_BY_CATEGORY = {s["category"]: s for s in FAILURE_SCENARIOS}
+_SCENARIOS_BY_CATEGORY: dict[str, dict[str, Any]] = {s["category"]: s for s in FAILURE_SCENARIOS}
 
 
 def _pick_severity() -> str:
@@ -407,6 +408,7 @@ def _generate_entry(
         note = random.choice(NORMAL_NOTES)
 
     if ctx is None:
+
         def reading(name):
             return _sensor_reading(name, overrides, signal_strength)
     else:
@@ -449,7 +451,7 @@ def _generate_correlated_burst(
     """
     scenario = random.choice(FAILURE_SCENARIOS)
     count = random.randint(3, 6)
-    entries = []
+    entries: list[dict[str, Any]] = []
     ts = start
     severities = ["WARNING"] + ["ERROR"] * (count - 2) + ["CRITICAL"]
     for i in range(count):
@@ -503,7 +505,7 @@ def generate_logs(
         raise ValueError(f"signal_strength must be between 0 and 1, got {signal_strength}")
     random.seed(seed)
     ctx = _make_context() if realistic else None
-    entries = []
+    entries: list[dict[str, Any]] = []
     ts = datetime.strptime(start_date, "%Y-%m-%d")
 
     while len(entries) < num_entries:
@@ -541,13 +543,22 @@ def save_logs(entries: list[dict], path: str | Path) -> Path:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Generate synthetic manufacturing logs")
     parser.add_argument("-n", "--num-entries", type=int, default=2000, help="Number of entries")
-    parser.add_argument("-o", "--output", type=str, default="data/sample_logs.csv", help="Output path")
+    parser.add_argument(
+        "-o", "--output", type=str, default="data/sample_logs.csv", help="Output path"
+    )
     parser.add_argument("--start-date", type=str, default="2025-01-01", help="Start date")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
-    parser.add_argument("--signal", type=float, default=1.0,
-                        help="Fault signal strength in the sensors, 0 to 1 (default 1.0)")
-    parser.add_argument("--legacy", action="store_true",
-                        help="Old easy data: each error code family maps to one failure type")
+    parser.add_argument(
+        "--signal",
+        type=float,
+        default=1.0,
+        help="Fault signal strength in the sensors, 0 to 1 (default 1.0)",
+    )
+    parser.add_argument(
+        "--legacy",
+        action="store_true",
+        help="Old easy data: each error code family maps to one failure type",
+    )
     args = parser.parse_args()
 
     logs = generate_logs(

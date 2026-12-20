@@ -8,33 +8,34 @@ Usage:
     streamlit run app.py
 """
 
-import streamlit as st
+import os
+import sys
+from pathlib import Path
+
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-from pathlib import Path
-import sys
-import os
+import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from src.generator import generate_logs, save_logs
-from src.parser import (
-    SENSOR_COLS,
-    load_logs,
-    add_time_features,
-    compute_sensor_stats,
-    flag_anomalies,
-    get_severity_summary,
-    get_failure_windows,
-    prepare_for_llm,
-)
 from src.analyzer import (
     DEFAULT_MODELS,
     ENV_KEYS,
     FREE_KEY_URLS,
     ManufacturingAnalyzer,
     evaluate_diagnoses,
+)
+from src.generator import generate_logs, save_logs
+from src.parser import (
+    SENSOR_COLS,
+    add_time_features,
+    compute_sensor_stats,
+    flag_anomalies,
+    get_failure_windows,
+    get_severity_summary,
+    load_logs,
+    prepare_for_llm,
 )
 from src.report import generate_report
 
@@ -140,8 +141,10 @@ with tab_overview:
     col4.metric("Anomalies Detected", int(df["is_anomaly"].sum()))
 
     st.subheader("Events by Severity")
-    severity_counts = df["severity"].value_counts().reindex(
-        ["INFO", "WARNING", "ERROR", "CRITICAL"], fill_value=0
+    severity_counts = (
+        df["severity"]
+        .value_counts()
+        .reindex(["INFO", "WARNING", "ERROR", "CRITICAL"], fill_value=0)
     )
     fig_sev = px.bar(
         x=severity_counts.index,
@@ -197,9 +200,7 @@ with tab_sensors:
 
     sensor_cols = SENSOR_COLS
 
-    selected_machine = st.selectbox(
-        "Select machine", sorted(df["machine_id"].unique())
-    )
+    selected_machine = st.selectbox("Select machine", sorted(df["machine_id"].unique()))
     selected_sensor = st.selectbox("Select sensor", sensor_cols)
 
     machine_df = df[df["machine_id"] == selected_machine].copy()
@@ -268,7 +269,7 @@ with tab_failures:
     else:
         st.info(f"Found **{len(windows)}** failure windows")
 
-        for i, w in enumerate(windows):
+        for _i, w in enumerate(windows):
             with st.expander(
                 f"🔴 {w['machine_id']} — {w['start'].strftime('%Y-%m-%d %H:%M')} "
                 f"({w['event_count']} events, {w['duration_minutes']:.0f} min)"
@@ -310,7 +311,9 @@ with tab_llm:
     provider_key = provider.split(" ")[0]
 
     if provider_key == "ollama":
-        st.info("Make sure Ollama is running locally (`ollama serve`) with a model pulled (`ollama pull llama3.1:8b`).")
+        st.info(
+            "Make sure Ollama is running locally (`ollama serve`) with a model pulled (`ollama pull llama3.1:8b`)."
+        )
         api_key = "ollama"
     else:
         env_key = ENV_KEYS.get(provider_key) or ""
@@ -324,11 +327,14 @@ with tab_llm:
             help=help_text,
         )
 
-    model = st.text_input(
-        "Model",
-        value=DEFAULT_MODELS[provider_key],
-        help="Override if your account uses a different model name.",
-    ).strip() or None
+    model = (
+        st.text_input(
+            "Model",
+            value=DEFAULT_MODELS[provider_key],
+            help="Override if your account uses a different model name.",
+        ).strip()
+        or None
+    )
 
     if not windows:
         st.success("No failure windows to analyze.")
@@ -412,14 +418,18 @@ with tab_llm:
             "Classification accuracy vs. ground truth",
             f"{evaluation['accuracy']:.0%}",
             help=f"{evaluation['correct']} of {evaluation['scored']} labeled windows "
-                 "classified into the right failure category.",
+            "classified into the right failure category.",
         )
 
     if "diagnoses" in st.session_state:
         st.subheader("Detailed Diagnoses")
         for d in st.session_state["diagnoses"]:
             icon = "⚪" if d.failed else ("🔴" if d.severity_assessment == "CRITICAL" else "🟠")
-            label = "analysis failed" if d.failed else f"{d.failure_mode} ({d.confidence:.0%} confidence)"
+            label = (
+                "analysis failed"
+                if d.failed
+                else f"{d.failure_mode} ({d.confidence:.0%} confidence)"
+            )
             with st.expander(f"{icon} {d.machine_id} — {label}"):
                 st.write(f"**Root Cause:** {d.root_cause}")
                 st.write(f"**Time:** {d.start} → {d.end}")

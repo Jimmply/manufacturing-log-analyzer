@@ -28,20 +28,20 @@ from pathlib import Path
 # Add project root to path
 sys.path.insert(0, str(Path(__file__).parent))
 
+from src import baseline as ml_baseline
+from src.analyzer import PROVIDERS, ManufacturingAnalyzer, evaluate_diagnoses
 from src.generator import generate_logs, save_logs
 from src.parser import (
-    load_logs,
     add_time_features,
     compute_sensor_stats,
     flag_anomalies,
-    get_severity_summary,
     get_failure_windows,
+    get_severity_summary,
+    load_logs,
     prepare_for_llm,
     rank_failure_windows,
 )
-from src.analyzer import PROVIDERS, ManufacturingAnalyzer, evaluate_diagnoses
 from src.report import generate_report, save_report
-from src import baseline as ml_baseline
 
 
 def cmd_generate(args):
@@ -114,7 +114,7 @@ def cmd_analyze(args) -> int:
     print(f"\nRunning LLM analysis via {analyzer.provider} ({analyzer.model})...")
 
     def progress(i, total, machine_id):
-        print(f"  Analyzing window {i+1}/{total} — {machine_id}...")
+        print(f"  Analyzing window {i + 1}/{total} — {machine_id}...")
 
     diagnoses = analyzer.analyze_batch(prepared, progress_callback=progress)
     failed = [d for d in diagnoses if d.failed]
@@ -140,8 +140,11 @@ def cmd_analyze(args) -> int:
         try:
             # Same inputs the LLM gets: sensors, error codes and operator notes
             comparison = ml_baseline.compare_with_llm(
-                ranked[: len(prepared)], ranked[len(prepared):], diagnoses,
-                use_error_codes=True, use_notes=True,
+                ranked[: len(prepared)],
+                ranked[len(prepared) :],
+                diagnoses,
+                use_error_codes=True,
+                use_notes=True,
             )
         except ImportError:
             comparison = None
@@ -234,8 +237,11 @@ def cmd_baseline(args) -> int:
         print(f"Error: {e}", file=sys.stderr)
         return 1
 
-    parts = ["sensors"] + (["error codes"] if args.with_codes else []) \
+    parts = (
+        ["sensors"]
+        + (["error codes"] if args.with_codes else [])
         + (["operator notes"] if args.with_notes else [])
+    )
     features = " + ".join(parts) if len(parts) > 1 else "sensors only"
     print(f"ML baseline: random forest, {features}")
     print(
@@ -279,12 +285,20 @@ def cmd_run(args) -> int:
 
 def _add_llm_args(sub):
     sub.add_argument(
-        "-p", "--provider", type=str, default="gemini",
+        "-p",
+        "--provider",
+        type=str,
+        default="gemini",
         choices=PROVIDERS,
         help="LLM provider (default: gemini, which has a free tier)",
     )
-    sub.add_argument("-m", "--model", type=str, default=None,
-                     help="Model name override (default: a sensible model per provider)")
+    sub.add_argument(
+        "-m",
+        "--model",
+        type=str,
+        default=None,
+        help="Model name override (default: a sensible model per provider)",
+    )
     sub.add_argument("--api-key", type=str, default=None, help="API key (or set the env var)")
 
 
@@ -301,10 +315,17 @@ def main():
     gen_parser.add_argument("-o", "--output", type=str, default="data/sample_logs.csv")
     gen_parser.add_argument("--start-date", type=str, default="2025-01-01")
     gen_parser.add_argument("--seed", type=int, default=42)
-    gen_parser.add_argument("--signal", type=float, default=1.0,
-                            help="Fault signal strength in the sensors, 0 to 1 (lower is harder)")
-    gen_parser.add_argument("--legacy", action="store_true",
-                            help="Old easy data where each error code family maps to one failure type")
+    gen_parser.add_argument(
+        "--signal",
+        type=float,
+        default=1.0,
+        help="Fault signal strength in the sensors, 0 to 1 (lower is harder)",
+    )
+    gen_parser.add_argument(
+        "--legacy",
+        action="store_true",
+        help="Old easy data where each error code family maps to one failure type",
+    )
 
     # Analyze
     ana_parser = subparsers.add_parser("analyze", help="Analyze existing logs")
@@ -319,10 +340,17 @@ def main():
     run_parser.add_argument("-o", "--output", type=str, default="reports")
     run_parser.add_argument("--max-windows", type=int, default=5)
     run_parser.add_argument("--seed", type=int, default=42)
-    run_parser.add_argument("--signal", type=float, default=1.0,
-                            help="Fault signal strength in the sensors, 0 to 1 (lower is harder)")
-    run_parser.add_argument("--legacy", action="store_true",
-                            help="Old easy data where each error code family maps to one failure type")
+    run_parser.add_argument(
+        "--signal",
+        type=float,
+        default=1.0,
+        help="Fault signal strength in the sensors, 0 to 1 (lower is harder)",
+    )
+    run_parser.add_argument(
+        "--legacy",
+        action="store_true",
+        help="Old easy data where each error code family maps to one failure type",
+    )
     _add_llm_args(run_parser)
 
     # Classical ML baseline
@@ -330,14 +358,27 @@ def main():
         "baseline", help="Train and test a classical ML classifier (no API key needed)"
     )
     base_parser.add_argument("-i", "--input", type=str, required=True)
-    base_parser.add_argument("--test-fraction", type=float, default=0.3,
-                             help="Share of the latest windows held out for testing (default 0.3)")
-    base_parser.add_argument("--with-codes", action="store_true",
-                             help="Also use error code families as features")
-    base_parser.add_argument("--with-notes", action="store_true",
-                             help="Also use operator notes (TF-IDF words and word pairs)")
-    base_parser.add_argument("-o", "--output", type=str, default=None,
-                             help="Optional path for a JSON file with the results")
+    base_parser.add_argument(
+        "--test-fraction",
+        type=float,
+        default=0.3,
+        help="Share of the latest windows held out for testing (default 0.3)",
+    )
+    base_parser.add_argument(
+        "--with-codes", action="store_true", help="Also use error code families as features"
+    )
+    base_parser.add_argument(
+        "--with-notes",
+        action="store_true",
+        help="Also use operator notes (TF-IDF words and word pairs)",
+    )
+    base_parser.add_argument(
+        "-o",
+        "--output",
+        type=str,
+        default=None,
+        help="Optional path for a JSON file with the results",
+    )
 
     args = parser.parse_args()
 
