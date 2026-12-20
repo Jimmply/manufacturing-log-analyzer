@@ -1,12 +1,11 @@
-# Core
+# Runtime dependencies. For tests and linting, also install requirements-dev.txt.
 pandas>=2.0.0
 numpy>=1.24.0
-streamlit>=1.30.0
-plotly>=5.18.0
 scikit-learn>=1.3.0     # classical ML baseline
-pytest>=7.4.0
+streamlit>=1.30.0       # dashboard
+plotly>=5.18.0          # dashboard charts
 
-# LLM providers — install the one(s) you want to use:
-google-genai>=1.0.0     # Gemini (free) — recommended to start
-openai>=1.0.0           # OpenAI, Groq, or Ollama (all use OpenAI SDK)
-anthropic>=0.52.0       # Anthropic Claude (claude-sonnet-5-5 / claude-opus-5-5)
+# LLM providers: install the one(s) you want to use.
+google-genai>=1.0.0     # Gemini (free tier), the default provider
+openai>=1.0.0           # OpenAI, Groq and Ollama (all use the OpenAI SDK)
+anthropic>=0.52.0       # Anthropic Claude

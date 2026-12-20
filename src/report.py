@@ -160,18 +160,25 @@ def generate_evaluation_section(evaluation: dict) -> str:
     """Section scoring LLM classifications against ground-truth labels."""
     lines = ["## Classification Accuracy (vs. ground truth)", ""]
     if evaluation.get("accuracy") is None:
-        lines.append("No labeled windows were analyzed successfully, so accuracy can't be computed.")
+        lines.append(
+            "No labeled windows were analyzed successfully, so accuracy can't be computed."
+        )
     else:
         lines.append(
             f"**{evaluation['correct']} / {evaluation['scored']} correct "
             f"({evaluation['accuracy']:.0%})** on windows with a known failure category."
         )
     if evaluation.get("failed"):
-        lines.append(f"\n{evaluation['failed']} labeled window(s) failed to analyze and were excluded.")
+        lines.append(
+            f"\n{evaluation['failed']} labeled window(s) failed to analyze and were excluded."
+        )
     baseline = evaluation.get("baseline")
     if baseline and baseline.get("accuracy") is not None:
-        parts = ["sensor"] + (["error code"] if baseline.get("use_error_codes") else []) \
+        parts = (
+            ["sensor"]
+            + (["error code"] if baseline.get("use_error_codes") else [])
             + (["operator note"] if baseline.get("use_notes") else [])
+        )
         features = parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
         lines.append(
             f"\nFor reference, a random forest on {features} features, trained on the "
@@ -217,8 +224,7 @@ def generate_report(
     lines.append("")
     engine = " / ".join(x for x in (provider, model) if x) or "LLM"
     lines.append(
-        f"*Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} "
-        f"| Analysis by {engine}*"
+        f"*Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | Analysis by {engine}*"
     )
     lines.append("")
 

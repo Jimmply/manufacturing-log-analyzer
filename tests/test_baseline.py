@@ -3,8 +3,8 @@
 import hashlib
 import json
 import sys
-from collections import defaultdict
 from argparse import Namespace
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
@@ -65,8 +65,11 @@ class TestFeatures:
         assert sum(k.startswith("code_") for k in with_codes) == 7
 
     def test_missing_zscores_give_nan(self):
-        window = {"entries": [{"laser_power_w": 2000.0, "error_code": "E-201"}],
-                  "event_count": 1, "duration_minutes": 0.0}
+        window = {
+            "entries": [{"laser_power_w": 2000.0, "error_code": "E-201"}],
+            "event_count": 1,
+            "duration_minutes": 0.0,
+        }
         feats = baseline.window_features(window, use_error_codes=True)
         assert feats["laser_power_w_mean"] == 2000.0
         assert np.isnan(feats["laser_power_w_max_z"])
@@ -81,8 +84,14 @@ class TestFeatures:
 
 class TestNotes:
     def test_window_notes_joins_and_skips_blanks(self):
-        window = {"entries": [{"operator_notes": " Lens dirty. "}, {"operator_notes": ""},
-                              {"operator_notes": None}, {"operator_notes": "Cleaned it."}]}
+        window = {
+            "entries": [
+                {"operator_notes": " Lens dirty. "},
+                {"operator_notes": ""},
+                {"operator_notes": None},
+                {"operator_notes": "Cleaned it."},
+            ]
+        }
         assert baseline.window_notes(window) == "Lens dirty. Cleaned it."
         assert baseline.window_notes({"entries": []}) == ""
 
@@ -96,19 +105,39 @@ class TestNotes:
         result = baseline.evaluate_baseline(windows, use_error_codes=True, use_notes=True)
         assert result["use_notes"] is True
         assert result["majority_accuracy"] < result["accuracy"] <= 1.0
-        names = [name for name, _ in baseline.evaluate_baseline(
-            windows, use_notes=True, top_features=50)["top_features"]]
+        names = [
+            name
+            for name, _ in baseline.evaluate_baseline(windows, use_notes=True, top_features=50)[
+                "top_features"
+            ]
+        ]
         assert any(n.startswith("note: ") for n in names)
         assert any(n.endswith("_max_z") for n in names)
 
     def test_vocabulary_comes_from_training_windows_only(self):
-        train = [{"entries": [{"operator_notes": f"nozzle clogged {i % 2}", "failure_category": c,
-                               "temperature_c": 30.0 + i}], "event_count": 1, "duration_minutes": 0}
-                 for i, c in enumerate(["PNEUMATIC", "OPTICAL"] * 10)]
+        train = [
+            {
+                "entries": [
+                    {
+                        "operator_notes": f"nozzle clogged {i % 2}",
+                        "failure_category": c,
+                        "temperature_c": 30.0 + i,
+                    }
+                ],
+                "event_count": 1,
+                "duration_minutes": 0,
+            }
+            for i, c in enumerate(["PNEUMATIC", "OPTICAL"] * 10)
+        ]
         for i, w in enumerate(train):
             w["entries"][0]["operator_notes"] = "nozzle clogged" if i % 2 == 0 else "lens dirty"
-        target = [{"entries": [{"operator_notes": "zebra unicorn"}], "event_count": 1,
-                   "duration_minutes": 0}]
+        target = [
+            {
+                "entries": [{"operator_notes": "zebra unicorn"}],
+                "event_count": 1,
+                "duration_minutes": 0,
+            }
+        ]
         model_preds = baseline.predict_windows(train, target, use_notes=True)
         assert model_preds is not None and model_preds[0] in {"PNEUMATIC", "OPTICAL"}
         X, y, _ = baseline.build_dataset(train, use_notes=True)
@@ -149,7 +178,9 @@ class TestEvaluate:
             baseline.evaluate_baseline(windows[:5])
 
     def test_scoring_matches_llm_rule(self):
-        result = baseline.score_predictions(["THERMAL", "OPTICAL"], [["OPTICAL", "THERMAL"], ["PNEUMATIC"]])
+        result = baseline.score_predictions(
+            ["THERMAL", "OPTICAL"], [["OPTICAL", "THERMAL"], ["PNEUMATIC"]]
+        )
         assert result["correct"] == 1
         assert result["confusion"] == {"THERMAL -> THERMAL": 1, "PNEUMATIC -> OPTICAL": 1}
 
@@ -160,8 +191,9 @@ class TestCompareWithLLM:
         target = ranked[:5]
 
         def diag(failed):
-            return DiagnosisResult("m", "s", "e", "r", "THERMAL", 0.5, "HIGH", [], [], [], "", {},
-                                   failed=failed)
+            return DiagnosisResult(
+                "m", "s", "e", "r", "THERMAL", 0.5, "HIGH", [], [], [], "", {}, failed=failed
+            )
 
         result = baseline.compare_with_llm(target, ranked[5:], [diag(False)] * 4 + [diag(True)])
         assert result["scored"] == 4
@@ -186,7 +218,9 @@ def _codes_only_accuracy(windows):
     X, y, truth = baseline.build_dataset(labeled, use_error_codes=True)
     X = X[[c for c in X.columns if c.startswith("code_")]]
     model = baseline.make_model().fit(X.iloc[:n_train], y[:n_train])
-    return baseline.score_predictions(list(model.predict(X.iloc[n_train:])), truth[n_train:])["accuracy"]
+    return baseline.score_predictions(list(model.predict(X.iloc[n_train:])), truth[n_train:])[
+        "accuracy"
+    ]
 
 
 class TestLeakGuard:
@@ -229,8 +263,9 @@ class TestLeakGuard:
 def test_cli_baseline(tmp_path, capsys):
     csv = save_logs(generate_logs(1000, seed=11, signal_strength=0.3), tmp_path / "logs.csv")
     out = tmp_path / "baseline.json"
-    args = Namespace(input=str(csv), test_fraction=0.3, with_codes=False, with_notes=False,
-                     output=str(out))
+    args = Namespace(
+        input=str(csv), test_fraction=0.3, with_codes=False, with_notes=False, output=str(out)
+    )
     assert main.cmd_baseline(args) == 0
     assert "chronological split" in capsys.readouterr().out
     data = json.loads(out.read_text())
@@ -238,13 +273,19 @@ def test_cli_baseline(tmp_path, capsys):
     assert data["use_error_codes"] is False
     assert data["use_notes"] is False
 
-    args = Namespace(input=str(csv), test_fraction=0.3, with_codes=True, with_notes=True,
-                     output=None)
+    args = Namespace(
+        input=str(csv), test_fraction=0.3, with_codes=True, with_notes=True, output=None
+    )
     assert main.cmd_baseline(args) == 0
     assert "sensors + error codes + operator notes" in capsys.readouterr().out
 
 
 def test_cli_baseline_missing_file(tmp_path):
-    args = Namespace(input=str(tmp_path / "nope.csv"), test_fraction=0.3, with_codes=False,
-                     with_notes=False, output=None)
+    args = Namespace(
+        input=str(tmp_path / "nope.csv"),
+        test_fraction=0.3,
+        with_codes=False,
+        with_notes=False,
+        output=None,
+    )
     assert main.cmd_baseline(args) == 1

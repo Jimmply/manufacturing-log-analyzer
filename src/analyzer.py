@@ -23,7 +23,15 @@ from abc import ABC, abstractmethod
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
-FAILURE_MODES = {"THERMAL", "OPTICAL", "PNEUMATIC", "MECHANICAL", "MATERIAL", "ELECTRICAL", "UNKNOWN"}
+FAILURE_MODES = {
+    "THERMAL",
+    "OPTICAL",
+    "PNEUMATIC",
+    "MECHANICAL",
+    "MATERIAL",
+    "ELECTRICAL",
+    "UNKNOWN",
+}
 SEVERITIES = {"LOW", "MEDIUM", "HIGH", "CRITICAL"}
 PROVIDERS = ["gemini", "groq", "ollama", "anthropic", "openai"]
 
@@ -112,9 +120,11 @@ Provide a fleet-level summary. Respond with ONLY valid JSON:
 # Data classes
 # ---------------------------------------------------------------------------
 
+
 @dataclass
 class DiagnosisResult:
     """Result of analyzing a single failure window."""
+
     machine_id: str
     start: str
     end: str
@@ -133,6 +143,7 @@ class DiagnosisResult:
 @dataclass
 class FleetSummary:
     """Result of fleet-level analysis."""
+
     executive_summary: str
     top_issues: list[dict]
     maintenance_priorities: list[dict]
@@ -145,6 +156,7 @@ class FleetSummary:
 # ---------------------------------------------------------------------------
 # Provider backends
 # ---------------------------------------------------------------------------
+
 
 class LLMBackend(ABC):
     """Abstract base class for LLM providers."""
@@ -247,6 +259,7 @@ class GeminiBackend(LLMBackend):
 
     def call(self, system_prompt: str, user_prompt: str, max_tokens: int = 4096) -> str:
         from google.genai import types
+
         response = self.client.models.generate_content(
             model=self.model,
             contents=user_prompt,
@@ -303,9 +316,9 @@ def extract_json(text: str) -> dict:
         candidates.append(fence.group(1).strip())
     first, last = text.find("{"), text.rfind("}")
     if first != -1 and last > first:
-        candidates.append(text[first:last + 1])
+        candidates.append(text[first : last + 1])
 
-    error = None
+    error: Exception | None = None
     for candidate in candidates:
         try:
             data = json.loads(candidate)
@@ -395,9 +408,7 @@ def create_backend(
     """
     provider = (provider or "").lower().strip()
     if provider not in PROVIDERS:
-        raise ValueError(
-            f"Unknown provider '{provider}'. Choose from: {', '.join(PROVIDERS)}"
-        )
+        raise ValueError(f"Unknown provider '{provider}'. Choose from: {', '.join(PROVIDERS)}")
     model = model or DEFAULT_MODELS[provider]
 
     # Resolve API key from env if not provided
@@ -414,12 +425,14 @@ def create_backend(
             f"  Install: {INSTALL_HINTS.get(provider, '')}"
         )
 
+    key = api_key or ""  # non-empty here for every provider that needs one
+
     if provider == "gemini":
-        return GeminiBackend(api_key=api_key, model=model)
+        return GeminiBackend(api_key=key, model=model)
 
     elif provider == "groq":
         return OpenAICompatibleBackend(
-            api_key=api_key,
+            api_key=key,
             model=model,
             base_url="https://api.groq.com/openai/v1",
             provider="groq",
@@ -434,15 +447,16 @@ def create_backend(
         )
 
     elif provider == "anthropic":
-        return AnthropicBackend(api_key=api_key, model=model)
+        return AnthropicBackend(api_key=key, model=model)
 
     else:  # openai
-        return OpenAICompatibleBackend(api_key=api_key, model=model)
+        return OpenAICompatibleBackend(api_key=key, model=model)
 
 
 # ---------------------------------------------------------------------------
 # Analyzer (provider-agnostic)
 # ---------------------------------------------------------------------------
+
 
 class ManufacturingAnalyzer:
     """LLM-powered manufacturing log analyzer."""
@@ -488,7 +502,7 @@ class ManufacturingAnalyzer:
                 break
             except Exception as e:  # SDKs raise many different exception types
                 if attempt < self.max_retries and _is_retryable(e):
-                    time.sleep(self.retry_base_delay * (2 ** attempt))
+                    time.sleep(self.retry_base_delay * (2**attempt))
                     attempt += 1
                     continue
                 return {"error": f"LLM call failed ({type(e).__name__}): {e}"}
@@ -542,7 +556,9 @@ class ManufacturingAnalyzer:
             root_cause=str(result.get("root_cause") or "Unknown"),
             failure_mode=_as_choice(result.get("failure_mode"), FAILURE_MODES, "UNKNOWN"),
             confidence=min(max(_as_float(result.get("confidence")), 0.0), 1.0),
-            severity_assessment=_as_choice(result.get("severity_assessment"), SEVERITIES, "UNKNOWN"),
+            severity_assessment=_as_choice(
+                result.get("severity_assessment"), SEVERITIES, "UNKNOWN"
+            ),
             evidence=[str(e) for e in _as_list(result.get("evidence"))],
             recommended_actions=actions,
             parts_at_risk=[str(p) for p in _as_list(result.get("parts_at_risk"))],
@@ -664,6 +680,7 @@ class ManufacturingAnalyzer:
 # Evaluation against ground truth
 # ---------------------------------------------------------------------------
 
+
 def evaluate_diagnoses(
     prepared_windows: list[dict],
     diagnoses: list[DiagnosisResult],
@@ -681,7 +698,7 @@ def evaluate_diagnoses(
     """
     labeled = scored = correct = failed = 0
     confusion: Counter = Counter()
-    for window, diagnosis in zip(prepared_windows, diagnoses):
+    for window, diagnosis in zip(prepared_windows, diagnoses, strict=False):
         truth = [c for c in window.get("ground_truth_categories", []) if c]
         if not truth:
             continue

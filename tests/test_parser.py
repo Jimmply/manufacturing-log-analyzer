@@ -1,20 +1,21 @@
 """Tests for the manufacturing log parser module."""
 
-import pytest
-import pandas as pd
 import sys
 from pathlib import Path
+
+import pandas as pd
+import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.generator import generate_logs, save_logs
 from src.parser import (
-    load_logs,
     add_time_features,
     compute_sensor_stats,
     flag_anomalies,
-    get_severity_summary,
     get_failure_windows,
+    get_severity_summary,
+    load_logs,
     prepare_for_llm,
 )
 
@@ -47,10 +48,20 @@ class TestGenerator:
     def test_has_required_fields(self):
         logs = generate_logs(num_entries=10, seed=1)
         required = {
-            "timestamp", "machine_id", "operator", "shift",
-            "material", "severity", "error_code", "failure_category",
-            "laser_power_w", "temperature_c", "gas_pressure_psi",
-            "beam_alignment_mm", "feed_rate_mm_min", "coolant_flow_lpm",
+            "timestamp",
+            "machine_id",
+            "operator",
+            "shift",
+            "material",
+            "severity",
+            "error_code",
+            "failure_category",
+            "laser_power_w",
+            "temperature_c",
+            "gas_pressure_psi",
+            "beam_alignment_mm",
+            "feed_rate_mm_min",
+            "coolant_flow_lpm",
             "operator_notes",
         }
         assert required.issubset(set(logs[0].keys()))
@@ -116,12 +127,22 @@ class TestParser:
 
 class TestEdgeCases:
     def test_empty_dataframe(self):
-        df = pd.DataFrame(columns=[
-            "timestamp", "machine_id", "severity", "error_code",
-            "failure_category", "operator_notes",
-            "laser_power_w", "temperature_c", "gas_pressure_psi",
-            "beam_alignment_mm", "feed_rate_mm_min", "coolant_flow_lpm",
-        ])
+        df = pd.DataFrame(
+            columns=[
+                "timestamp",
+                "machine_id",
+                "severity",
+                "error_code",
+                "failure_category",
+                "operator_notes",
+                "laser_power_w",
+                "temperature_c",
+                "gas_pressure_psi",
+                "beam_alignment_mm",
+                "feed_rate_mm_min",
+                "coolant_flow_lpm",
+            ]
+        )
         df["timestamp"] = pd.to_datetime(df["timestamp"])
         windows = get_failure_windows(df)
         assert windows == []
@@ -140,6 +161,7 @@ class TestEdgeCases:
 class TestNormalization:
     def test_missing_required_columns(self):
         import io
+
         with pytest.raises(ValueError, match="laser_power_w"):
             load_logs(io.StringIO("timestamp,machine_id,severity\n2025-01-01,LC-01,INFO\n"))
 
@@ -155,6 +177,7 @@ class TestNormalization:
 
     def test_bad_rows_handled(self):
         import io
+
         csv = (
             "timestamp,machine_id,severity,laser_power_w,temperature_c,gas_pressure_psi,"
             "beam_alignment_mm,feed_rate_mm_min,coolant_flow_lpm\n"
@@ -175,12 +198,19 @@ class TestAnomalyDetection:
             temp = 25.0 + (i % 3) * 0.5
             if i == spike_at:
                 temp = 80.0
-            rows.append({
-                "timestamp": base + pd.Timedelta(minutes=30 * i), "machine_id": "LC-01",
-                "severity": "INFO", "laser_power_w": 2000.0, "temperature_c": temp,
-                "gas_pressure_psi": 150.0, "beam_alignment_mm": 0.02,
-                "feed_rate_mm_min": 2000.0, "coolant_flow_lpm": 10.0,
-            })
+            rows.append(
+                {
+                    "timestamp": base + pd.Timedelta(minutes=30 * i),
+                    "machine_id": "LC-01",
+                    "severity": "INFO",
+                    "laser_power_w": 2000.0,
+                    "temperature_c": temp,
+                    "gas_pressure_psi": 150.0,
+                    "beam_alignment_mm": 0.02,
+                    "feed_rate_mm_min": 2000.0,
+                    "coolant_flow_lpm": 10.0,
+                }
+            )
         return pd.DataFrame(rows)
 
     def test_single_spike_is_flagged(self):
@@ -212,7 +242,9 @@ class TestPrioritization:
         prepared = prepare_for_llm(df, windows, max_windows=5)
         severities = [p["max_severity"] for p in prepared]
         assert severities == sorted(severities, key=lambda s: s != "CRITICAL")
-        counts = [p["event_count"] for p in prepared if p["max_severity"] == prepared[0]["max_severity"]]
+        counts = [
+            p["event_count"] for p in prepared if p["max_severity"] == prepared[0]["max_severity"]
+        ]
         assert counts == sorted(counts, reverse=True)
 
     def test_prepare_for_llm_chronological_option(self, df):
@@ -222,6 +254,7 @@ class TestPrioritization:
 
     def test_prepared_entries_are_json_safe(self, df):
         import json
+
         df = flag_anomalies(compute_sensor_stats(df))
         prepared = prepare_for_llm(df, get_failure_windows(df), max_windows=10)
         text = json.dumps(prepared, allow_nan=False)

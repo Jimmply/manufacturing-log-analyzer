@@ -6,12 +6,12 @@ This is the 'classical' data science layer that feeds into the LLM analyzer.
 """
 
 import warnings
-
-import pandas as pd
-import numpy as np
-from pathlib import Path
 from datetime import timedelta
+from pathlib import Path
 from typing import IO
+
+import numpy as np
+import pandas as pd
 
 SENSOR_COLS = [
     "laser_power_w",
@@ -84,10 +84,7 @@ def add_time_features(df: pd.DataFrame) -> pd.DataFrame:
     df["day_of_week"] = df["timestamp"].dt.dayofweek
     df["date"] = df["timestamp"].dt.date
     df["time_since_last"] = (
-        df.groupby("machine_id")["timestamp"]
-        .diff()
-        .dt.total_seconds()
-        .fillna(0)
+        df.groupby("machine_id")["timestamp"].diff().dt.total_seconds().fillna(0)
     )
     return df
 
@@ -310,16 +307,18 @@ def prepare_for_llm(
             item["operator_notes"] = _clean(entry.get("operator_notes", "")) or ""
             entries_data.append(item)
 
-        prepared.append({
-            "machine_id": window["machine_id"],
-            "start": str(window["start"]),
-            "end": str(window["end"]),
-            "duration_minutes": round(window["duration_minutes"], 1),
-            "event_count": window["event_count"],
-            "max_severity": window["max_severity"],
-            "error_codes": window["error_codes"],
-            "entries": entries_data,
-            "ground_truth_categories": window.get("failure_categories", []),
-        })
+        prepared.append(
+            {
+                "machine_id": window["machine_id"],
+                "start": str(window["start"]),
+                "end": str(window["end"]),
+                "duration_minutes": round(window["duration_minutes"], 1),
+                "event_count": window["event_count"],
+                "max_severity": window["max_severity"],
+                "error_codes": window["error_codes"],
+                "entries": entries_data,
+                "ground_truth_categories": window.get("failure_categories", []),
+            }
+        )
 
     return prepared
