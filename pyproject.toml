@@ -15,13 +15,18 @@ select = [
     "UP",  # pyupgrade
     "SIM", # simplify
     "RUF", # ruff-specific
+    "S",   # security (flake8-bandit)
 ]
 ignore = [
     "E501",   # long lines: the formatter wraps code; long prompt strings stay readable
     "RUF001", # en dashes and arrows in user-facing text are intentional
     "RUF002",
     "RUF003",
+    "S311",   # random only drives the synthetic log generator, never secrets
 ]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]  # pytest uses assert
 
 [tool.ruff.lint.isort]
 known-first-party = ["src", "main"]
